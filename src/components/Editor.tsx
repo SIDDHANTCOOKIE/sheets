@@ -24,7 +24,7 @@ import {
 import { AUTOSAVE_ENABLED } from "../lib/constants";
 import type { BigSheetStore } from "../lib/v2/bigSheet";
 import { OPEN_MAX_CELLS, SheetTooLargeToOpenError, type SheetRootV2, type SheetSize } from "../lib/v2/root";
-import { BigSheetView } from "./BigSheetView";
+import { BigSheetView, type BigStatus } from "./BigSheetView";
 import { Avatar } from "./Avatar";
 import { Dialog } from "./Dialog";
 import { Menu, MenuItem, MenuSeparator } from "./Menu";
@@ -115,6 +115,21 @@ export function Editor() {
   // Set when the sheet is too big for the editor: shown instead of the grid, nothing is downloaded.
   const [tooLarge, setTooLarge] = useState<SheetSize | null>(null);
   const [bigRoot, setBigRoot] = useState<SheetRootV2 | null>(null);
+  // A big sheet's own status (see BigSheetView), and a short "Loaded" once a download has finished.
+  const [bigStatus, setBigStatus] = useState<BigStatus>("saved");
+  const [justLoaded, setJustLoaded] = useState(false);
+  const prevBigStatus = useRef<BigStatus>("saved");
+  useEffect(() => {
+    const was = prevBigStatus.current;
+    prevBigStatus.current = bigStatus;
+    if (was === "loading" && bigStatus !== "loading") {
+      setJustLoaded(true);
+      const timer = window.setTimeout(() => setJustLoaded(false), 1600);
+      return () => window.clearTimeout(timer);
+    }
+    setJustLoaded(false);
+  }, [bigStatus]);
+  const bigShown: BigStatus | "loaded" = bigStatus === "saved" && justLoaded ? "loaded" : bigStatus;
   const [saveState, setSaveState] = useState<SaveState>("idle");
   const saveStateRef = useRef<SaveState>("idle");
   const [lastSavedAt, setLastSavedAt] = useState<number | undefined>(undefined);
@@ -136,6 +151,9 @@ export function Editor() {
   const lastEventIdRef = useRef<string | undefined>(undefined);
   const remoteCheckRef = useRef(false);
   const saveNowRef = useRef<() => Promise<void>>(async () => {});
+  const scheduleSaveRef = useRef<() => void>(() => {});
+  /** Goes up with every title edit, so a save can tell that the title changed while it was running. */
+  const titleSeqRef = useRef(0);
 
   const canEdit = !!entry?.editKey;
 
@@ -171,6 +189,15 @@ export function Editor() {
       if (currentEntry && !currentEntry.editKey) updateSaveState("readonly");
       return;
     }
+    // Nothing was edited since the last save (or load): there is nothing to write, so no new version is published.
+    // A failed save ("offline") still has its edits waiting, and is retried.
+    if (!dirtyRef.current && saveStateRef.current !== "offline") {
+      if (saveTimerRef.current) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      return;
+    }
     if (saveInFlightRef.current) {
       queuedSaveRef.current = true;
       return;
@@ -181,6 +208,10 @@ export function Editor() {
       saveTimerRef.current = null;
     }
     updateSaveState("saving");
+    // What the save is about to write; an edit made while it runs is not part of it.
+    const store = storeRef.current;
+    const stamp = store?.changeCount;
+    const titleStamp = titleSeqRef.current;
     let docToSave: SheetDocument = currentDoc;
     try {
       docToSave = await buildCurrentWorkbook(currentDoc, Date.now());
@@ -188,12 +219,21 @@ export function Editor() {
       const { event } = await library.saveDocument(currentEntry, docToSave);
       lastEventAtRef.current = event.created_at * 1000;
       lastEventIdRef.current = event.id;
-      storeRef.current?.markSaved();
-      setTitle(docToSave.title);
+      const editedMeanwhile =
+        (store && stamp !== undefined ? !store.markSaved(stamp) : false) || titleSeqRef.current !== titleStamp;
       setLastSavedAt(Date.now());
-      dirtyRef.current = false;
-      setDirty(false);
-      updateSaveState("saved");
+      if (editedMeanwhile) {
+        // Typing went on during the upload: those edits are still unsaved, so the next save is scheduled.
+        dirtyRef.current = true;
+        setDirty(true);
+        updateSaveState("unsaved");
+        scheduleSaveRef.current();
+      } else {
+        setTitle(docToSave.title);
+        dirtyRef.current = false;
+        setDirty(false);
+        updateSaveState("saved");
+      }
       if (currentEntry.title !== docToSave.title) {
         void library.updateTitle(currentEntry, docToSave.title).catch(() => {});
       }
@@ -227,6 +267,7 @@ export function Editor() {
       void saveNowRef.current();
     }, 1400);
   }, [updateSaveState]);
+  scheduleSaveRef.current = scheduleSave;
 
   /** The grid has (or no longer has) unsaved changes. */
   const handleGridDirty = useCallback(
@@ -457,8 +498,10 @@ export function Editor() {
     setTitle(value);
     if (!value.trim()) return;
     if (documentRef.current) {
+      if (documentRef.current.title === value) return; // the same title again is no edit
       documentRef.current = { ...documentRef.current, title: value };
     }
+    titleSeqRef.current++;
     markDirty();
     scheduleSave();
   };
@@ -655,15 +698,25 @@ export function Editor() {
             )}
           </div>
 
-          <div className={`sync-status sync-${saveState}`}>
-            {statusIcon[saveState]}
-            <span>{saveLabel(saveState, lastSavedAt)}</span>
-            {saveState === "offline" && (
-              <button type="button" className="sync-retry" onClick={() => void saveNow()}>
-                Retry
-              </button>
-            )}
-          </div>
+          {bigRoot ? (
+            // A sheet too big to open here reports what it is really doing: downloading rows, saving, waiting to be saved.
+            <div className={`sync-status sync-${bigShown === "loaded" ? "saved" : bigShown === "loading" ? "idle" : bigShown}`}>
+              {statusIcon[bigShown === "loaded" ? "saved" : bigShown === "loading" ? "idle" : bigShown]}
+              <span>
+                {{ loading: "Loading…", loaded: "Loaded", saving: "Saving…", unsaved: "Unsaved changes", saved: "Saved" }[bigShown]}
+              </span>
+            </div>
+          ) : (
+            <div className={`sync-status sync-${saveState}`}>
+              {statusIcon[saveState]}
+              <span>{saveLabel(saveState, lastSavedAt)}</span>
+              {saveState === "offline" && (
+                <button type="button" className="sync-retry" onClick={() => void saveNow()}>
+                  Retry
+                </button>
+              )}
+            </div>
+          )}
 
           <button type="button" className="btn btn-outline" onClick={() => setShareOpen(true)}>
             <Share2 size={15} /> Share
@@ -785,7 +838,7 @@ export function Editor() {
       )}
 
       {error && bigRoot && entry ? (
-        <BigSheetView entry={entry} root={bigRoot} />
+        <BigSheetView entry={entry} root={bigRoot} onStatus={setBigStatus} />
       ) : error && tooLarge ? (
         <div className="editor-error editor-error-inline">
           <AlertTriangle size={24} />

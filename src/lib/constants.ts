@@ -18,10 +18,11 @@ export const DEFAULT_RELAYS = [
 ];
 
 /**
- * Automatic saving is off for now: every save of a big sheet can ask the signer for approval, so
- * saves happen only when the user presses Save (or Ctrl+S). Flip to true to restore autosave.
+ * Automatic saving of sheets opened in the editor: a save runs a moment after the last edit, only when
+ * something was actually edited. (Sheets too big to open there, which go through the storage servers and the
+ * signer, still save only when the user presses Save.) Ctrl+S saves at once. Set to false to turn it off.
  */
-export const AUTOSAVE_ENABLED = false;
+export const AUTOSAVE_ENABLED = true;
 
 /**
  * Editing of sheets too big for the main editor (BigSheetView). Off = big sheets open read-only

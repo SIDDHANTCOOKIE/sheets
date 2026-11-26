@@ -4,7 +4,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { addBorder, columnName, Grid, type BorderType, type GridData, type Selection } from "@formstr/sheets-grid";
 import { AlertTriangle, Loader2, Save } from "lucide-react";
-import { BIG_SHEET_EDITING } from "../lib/constants";
+import { AUTOSAVE_ENABLED, BIG_SHEET_EDITING } from "../lib/constants";
+
 import { BigSheetStore } from "../lib/v2/bigSheet";
 import { sortArea } from "../lib/v2/bigSort";
 import { editStructure, renameTabAndFormulas } from "../lib/v2/bigStructure";
@@ -46,6 +47,11 @@ import { BigSheetToolbar, shiftDecimals, type StylePatch } from "./BigSheetToolb
 import { useLibrary } from "../providers/LibraryProvider";
 import { useToast } from "../providers/ToastProvider";
 import { cx } from "../lib/utils";
+
+export type BigStatus = "loading" | "saving" | "unsaved" | "saved";
+
+/** Wait this long after the last edit before a big sheet saves itself (each save uploads chunks and asks the signer). */
+const BIG_AUTOSAVE_MS = 4000;
 
 /** The formula engine's number formatter (scientific, accounting, times, dates, [$€-407]...), once it has loaded. */
 let formatter: ((value: number, format: string) => string) | null = null;
@@ -153,10 +159,13 @@ export function BigSheetView({
   root,
   document,
   host,
+  onStatus,
 }: {
   entry: LibraryEntry;
   root?: SheetRootV2;
   document?: WorkbookDocument;
+  /** A big sheet reports what it is doing (downloading rows, saving, waiting to be saved) so the page can show it. */
+  onStatus?: (status: BigStatus) => void;
   /** The editor around a small sheet: it owns saving, so the grid reports to it (and asks it to save). */
   host?: {
     onStore: (store: BigSheetStore) => void;
@@ -952,22 +961,33 @@ export function BigSheetView({
   // A small sheet's editor learns about the store and about unsaved changes.
   useEffect(() => host?.onStore(store), [host?.onStore, store]); // eslint-disable-line react-hooks/exhaustive-deps
   const wasDirty = useRef(false);
+  const seenChanges = useRef(store.changeCount);
   useEffect(() => {
-    const now = store.dirtyCount > 0;
-    if (now === wasDirty.current) return;
+    const now = store.hasChanges;
+    // Every real edit is reported (so the editor can wait for a pause in the typing), not only the first one.
+    const edited = store.changeCount !== seenChanges.current;
+    seenChanges.current = store.changeCount;
+    if (now === wasDirty.current && !(now && edited)) return;
     wasDirty.current = now;
     host?.onDirtyChange(now);
   }, [version, store]); // eslint-disable-line react-hooks/exhaustive-deps
   // Which tab is open is remembered with the sheet.
   useEffect(() => store.setActiveTab(tab), [store, tab]);
 
-  const save = useCallback(async () => {
+  const savingRef = useRef(false);
+  const autosaveTimer = useRef<number | null>(null);
+  const autosaveRef = useRef<() => void>(() => {});
+
+  /** `auto`: started by autosave, not by the Save button (no "Saved." toast; a failed one is not retried by itself). */
+  const save = useCallback(async (auto = false) => {
     if (host) {
-      if (store.dirtyCount > 0) await host.save();
+      if (store.hasChanges) await host.save();
       return;
     }
-    if (store.dirtyCount === 0 || saving) return;
+    if (!store.hasChanges || savingRef.current) return;
+    savingRef.current = true;
     setSaving(true);
+    let saved = false;
     try {
       const target = library.bigSheetUpload();
       if (!target.signer || target.servers.length === 0) throw new Error("Sign in and tick a storage server to save.");
@@ -989,14 +1009,57 @@ export function BigSheetView({
       });
       await library.publishBigRoot(entry, next);
       uploadProgress.dismiss();
-      toast("Saved.", "success");
+      saved = true;
+      if (!auto) toast("Saved.", "success");
     } catch (error) {
       uploadProgress.dismiss();
       toast(error instanceof Error ? error.message : "Couldn't save.", "error");
     } finally {
+      savingRef.current = false;
       setSaving(false);
+      // Typing went on during the upload: those edits were not part of it, so they get their own save.
+      if (saved && store.hasChanges) autosaveRef.current();
     }
-  }, [entry, host, library, saving, store, toast]);
+  }, [entry, host, library, store, toast]);
+
+  // Autosave: a while after the last real edit the changes are saved (only when something was edited).
+  // Each save uploads the changed chunks and asks the signer, hence the longer wait than for small sheets.
+  autosaveRef.current = () => {
+    if (host || !canEdit || !AUTOSAVE_ENABLED) return;
+    if (autosaveTimer.current) window.clearTimeout(autosaveTimer.current);
+    autosaveTimer.current = window.setTimeout(() => {
+      autosaveTimer.current = null;
+      void save(true);
+    }, BIG_AUTOSAVE_MS);
+  };
+  // What the sheet is doing right now, for the status chip: saving first, then downloading rows, then waiting to be saved.
+  const lastStatus = useRef<BigStatus | null>(null);
+  const status: BigStatus = saving ? "saving" : store.loadingCount > 0 ? "loading" : store.hasChanges ? "unsaved" : "saved";
+  useEffect(() => {
+    if (status === lastStatus.current) return;
+    const report = () => {
+      lastStatus.current = status;
+      onStatus?.(status);
+    };
+    if (lastStatus.current === "loading") {
+      // Chunks often load one right after another (the background formula scan): "loading" ends only after a short quiet moment.
+      const timer = window.setTimeout(report, 500);
+      return () => window.clearTimeout(timer);
+    }
+    report();
+  }, [status, onStatus]);
+  const autosaveSeen = useRef(store.changeCount);
+  useEffect(() => {
+    if (store.changeCount === autosaveSeen.current) return;
+    autosaveSeen.current = store.changeCount;
+    if (store.hasChanges) autosaveRef.current();
+  }, [version, store]);
+  useEffect(
+    () => () => {
+      if (autosaveTimer.current) window.clearTimeout(autosaveTimer.current);
+    },
+    [],
+  );
 
   useEffect(() => {
     if (host) return; // the editor around a small sheet handles Ctrl+S
@@ -1012,7 +1075,7 @@ export function BigSheetView({
 
   useEffect(() => {
     const warn = (event: BeforeUnloadEvent) => {
-      if (store.dirtyCount > 0) event.preventDefault();
+      if (store.hasChanges) event.preventDefault();
     };
     window.addEventListener("beforeunload", warn);
     return () => window.removeEventListener("beforeunload", warn);
@@ -1029,12 +1092,16 @@ export function BigSheetView({
         const result = await calculateTyped(store, tab, row, col, formula, (done, total) =>
           setCalculating(total > 1 ? `Calculating… chunk ${done} of ${total}` : "Calculating…"),
         );
-        await store.edit(tab, row, col, row, col, (cell) => ({
-          ...(cell?.style ? { style: cell.style } : {}),
-          formula,
-          value: result.value,
-          ...(result.error ? { type: "error" as const } : {}),
-        }));
+        await store.edit(tab, row, col, row, col, (cell) => {
+          // The same formula giving the same result is not an edit.
+          if (cell && cell.formula?.replace(/^=/, "") === formula && JSON.stringify(cell.value) === JSON.stringify(result.value) && (cell.type === "error") === !!result.error) return cell;
+          return {
+            ...(cell?.style ? { style: cell.style } : {}),
+            formula,
+            value: result.value,
+            ...(result.error ? { type: "error" as const } : {}),
+          };
+        });
       } catch (error) {
         toast(error instanceof Error ? error.message : "Couldn't calculate that formula.", "error");
       } finally {
@@ -1290,9 +1357,9 @@ export function BigSheetView({
           Download .xlsx
         </button>
         {canEdit && (
-          <button type="button" className="btn btn-primary btn-sm" disabled={saving || !!host?.saving || store.dirtyCount === 0} onClick={() => void save()}>
+          <button type="button" className="btn btn-primary btn-sm" disabled={saving || !!host?.saving || !store.hasChanges} onClick={() => void save()}>
             {saving || host?.saving ? <Loader2 size={14} className="spin" /> : <Save size={14} />}
-            {store.dirtyCount ? (store.inMemory ? "Save" : `Save ${store.dirtyCount} changed chunk${store.dirtyCount === 1 ? "" : "s"}`) : "Saved"}
+            {store.hasChanges ? (store.inMemory || store.dirtyCount === 0 ? "Save" : `Save ${store.dirtyCount} changed chunk${store.dirtyCount === 1 ? "" : "s"}`) : "Saved"}
           </button>
         )}
       </div>
