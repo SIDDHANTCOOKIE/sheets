@@ -112,12 +112,16 @@ export async function publishEvent(
   relays: string[],
   _timeoutMs = 10_000,
 ): Promise<{ accepted: number; relays: string[] }> {
-  const result = await dataLayer.publishEvent(event, {
-    relays: mergeRelays(relays),
-  });
-  const accepted = result.relayResults
-    .filter((relay) => relay.status === "accepted")
-    .map((relay) => relay.relay);
+  const send = async () => {
+    const result = await dataLayer.publishEvent(event, { relays: mergeRelays(relays) });
+    return result.relayResults.filter((relay) => relay.status === "accepted").map((relay) => relay.relay);
+  };
+  let accepted = await send();
+  // Relay connections that sat idle can fail the first try while they reconnect: try once more before giving up.
+  if (accepted.length === 0) {
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    accepted = await send();
+  }
 
   if (accepted.length === 0) {
     throw new Error("Couldn't reach any relay. Your work is saved on this device.");

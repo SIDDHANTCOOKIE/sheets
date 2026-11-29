@@ -2,6 +2,7 @@
 // old one is left on the server. This decides which old files may be deleted after a save has been published.
 
 import type { TabMemory } from "../crypto";
+import type { SheetRootV2 } from "./root";
 
 /** A stored file (by its hash) and the servers known to hold it. */
 export interface BlobHold {
@@ -50,4 +51,52 @@ export class BlobJanitor {
     this.live = now;
     return due;
   }
+
+  /** Files replaced by the last save, waiting for the next one. Kept across page loads (see restore). */
+  pending(): BlobHold[] {
+    return [...this.waiting.values()];
+  }
+
+  /**
+   * Files a save in an earlier visit replaced and that were still waiting: they are deleted after this visit's
+   * first save (unless that version uses them again). Without this, the last replaced file of every visit stayed.
+   */
+  restore(holds: BlobHold[]): void {
+    for (const hold of holds) if (!this.waiting.has(hold.x)) this.waiting.set(hold.x, hold);
+  }
+}
+
+const PENDING_PREFIX = "formstr-sheets:blob-pending:";
+
+/** Remembers which replaced files of a sheet still wait to be deleted (this device only). */
+export function loadPendingDeletes(sheet: string): BlobHold[] {
+  try {
+    const list = JSON.parse(localStorage.getItem(PENDING_PREFIX + sheet) ?? "[]") as BlobHold[];
+    return Array.isArray(list) ? list.filter((hold) => typeof hold?.x === "string" && Array.isArray(hold.servers)) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function savePendingDeletes(sheet: string, holds: BlobHold[]): void {
+  try {
+    if (holds.length === 0) localStorage.removeItem(PENDING_PREFIX + sheet);
+    else localStorage.setItem(PENDING_PREFIX + sheet, JSON.stringify(holds));
+  } catch {
+    // Storage full or blocked: those files are just not deleted.
+  }
+}
+
+/** Every file a published root points at (its chunks, a tab's index blob, an older single-blob tab). */
+export function holdsOfRoot(root: SheetRootV2): BlobHold[] {
+  const holds = new Map<string, BlobHold>();
+  const add = (x: string | undefined) => {
+    if (x) holds.set(x, { x, servers: [...root.servers] });
+  };
+  for (const tab of root.tabs) {
+    add(tab.blob?.x);
+    if (Array.isArray(tab.chunks)) for (const chunk of tab.chunks) add(chunk.ref?.x);
+    else if (tab.chunks) add(tab.chunks.index.x);
+  }
+  return [...holds.values()];
 }

@@ -128,6 +128,23 @@ describe("which replaced files may be deleted (one save later, never one still i
     for (let i = 0; i < 4; i++) expect(janitor.published([hold("a"), hold("b")])).toEqual([]);
   });
 
+  it("a file replaced by the last save of an earlier visit is deleted after this visit's first save", () => {
+    const first = new BlobJanitor();
+    first.seed([hold("a"), hold("b")]);
+    first.published([hold("a"), hold("c")]); // b replaced; the page is then closed before another save
+    const later = new BlobJanitor();
+    later.restore(first.pending());
+    later.seed([hold("a"), hold("c")]);
+    expect(names(later.published([hold("a"), hold("c")]))).toEqual(["b"]);
+  });
+
+  it("a restored file that the new version uses again is kept", () => {
+    const later = new BlobJanitor();
+    later.restore([hold("b")]);
+    later.seed([hold("a"), hold("b")]);
+    expect(later.published([hold("a"), hold("b")])).toEqual([]);
+  });
+
   it("only the first seed counts", () => {
     const janitor = new BlobJanitor();
     janitor.seed([hold("a")]);

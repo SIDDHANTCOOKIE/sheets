@@ -24,6 +24,7 @@ import {
   buildSheetDeletionEvent,
   buildSheetEvent,
   decodeSheetEvent,
+  decryptWithSecret,
   generateDocKeys,
   sheetEventFromRoot,
   storedBytesOf,
@@ -44,9 +45,9 @@ import {
   subscribeSheet,
 } from "../lib/nostr";
 import { createWorkbookFromFortune } from "../lib/workbook";
-import { BlobUnavailableError, NoStorageServerError, SheetTooLargeToOpenError, type SheetRootV2 } from "../lib/v2/root";
+import { BlobUnavailableError, isSheetRootV2, NoStorageServerError, SheetTooLargeToOpenError, type SheetRootV2 } from "../lib/v2/root";
 import { deleteBlobs, editKeySigner, mergeServers } from "../lib/v2/blossom";
-import { BlobJanitor, holdsOfMemory, type BlobHold } from "../lib/v2/cleanup";
+import { BlobJanitor, holdsOfMemory, holdsOfRoot, loadPendingDeletes, savePendingDeletes, type BlobHold } from "../lib/v2/cleanup";
 import { uploadProgress } from "../lib/v2/progress";
 import { templateById } from "../lib/templates";
 import {
@@ -1021,19 +1022,40 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       let janitor = janitorsRef.current.get(entry.coordinate);
       if (!janitor) {
         janitor = new BlobJanitor();
+        janitor.restore(loadPendingDeletes(entry.coordinate));
         janitorsRef.current.set(entry.coordinate, janitor);
       }
       janitor.seed(before);
       const due = janitor.published(holdsOfMemory(reuseFor(entry.coordinate), tabIds));
+      savePendingDeletes(entry.coordinate, janitor.pending());
+      // Only files this person uploaded can be deleted by them (servers let the uploader delete); others are skipped.
       if (due.length > 0) await deleteBlobs(due, { signer: signer ?? editKeySigner(entry.editKey) });
     },
     [reuseFor, signer],
   );
 
+  /** The files the latest published version of a sheet points at, read from its root only. */
+  const publishedHolds = useCallback(
+    async (entry: LibraryEntry): Promise<BlobHold[]> => {
+      try {
+        const event = await fetchLatestEvent(relays, { kinds: [KIND_SHEET], authors: [entry.editPubkey], "#d": [entry.id], limit: 1 }, 3000);
+        if (!event) return [];
+        const parsed: unknown = JSON.parse(decryptWithSecret(event.content, entry.viewKey));
+        return isSheetRootV2(parsed) ? holdsOfRoot(parsed) : [];
+      } catch {
+        return [];
+      }
+    },
+    [relays],
+  );
+
   const saveDocument = useCallback(
     async (entry: LibraryEntry, document: SheetDocument) => {
       if (!entry.editKey) throw new Error("You have view-only access to this sheet.");
-      const before = holdsOfMemory(reuseFor(entry.coordinate));
+      let before = holdsOfMemory(reuseFor(entry.coordinate));
+      // Opened from this device's copy: which files the published version uses is not known yet. Read them from
+      // its root (no download), so the files this save replaces are deleted later instead of staying forever.
+      if (before.length === 0) before = await publishedHolds(entry);
       const now = Date.now();
       const nextDocument: SheetDocument = { ...document, updatedAt: now };
       const createdAt = Math.max(
@@ -1101,7 +1123,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         throw err;
       }
     },
-    [buildEvent, cleanUpAfterSave, relays, replaceEntries, reuseFor],
+    [buildEvent, cleanUpAfterSave, publishedHolds, relays, replaceEntries, reuseFor],
   );
 
   const updateTitle = useCallback(
