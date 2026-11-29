@@ -212,6 +212,24 @@ describe("a save writes only the chunks that were edited", () => {
     expect(t.store.hasChanges).toBe(false);
   });
 
+  it("a chunk a save replaced is offered for deletion after the next save, and nothing else is", async () => {
+    const t = await bigStore();
+    await t.store.load(0, 1);
+    const row = t.store.tabs[0].chunks[1].rowStart;
+    const original = t.store.tabs[0].chunks[1].ref.x;
+    await t.store.setCell(0, row, 0, "one");
+    await t.save();
+    const afterFirst = t.store.tabs[0].chunks[1].ref.x;
+    expect(t.store.publishedBlobs()).toEqual([]); // the first save only marks the old chunk as replaced
+    await t.store.setCell(0, row, 0, "two");
+    await t.save();
+    expect(t.store.publishedBlobs().map((hold) => hold.x)).toEqual([original]); // one save later it can go; no other chunk
+    await t.save(); // nothing changed, but the chunk the second save replaced is now one save old
+    expect(t.store.publishedBlobs().map((hold) => hold.x)).toEqual([afterFirst]);
+    await t.save();
+    expect(t.store.publishedBlobs()).toEqual([]); // and then there is nothing left to delete
+  });
+
   it("tells when rows are downloading (for the Loading… label) and when that is over", async () => {
     const t = await bigStore();
     const last = t.store.tabs[0].chunks.length - 1;

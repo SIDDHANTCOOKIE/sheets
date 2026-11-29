@@ -4,7 +4,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { addBorder, columnName, Grid, type BorderType, type GridData, type Selection } from "@formstr/sheets-grid";
 import { AlertTriangle, Loader2, Save } from "lucide-react";
-import { AUTOSAVE_ENABLED, BIG_SHEET_EDITING } from "../lib/constants";
+import { AUTOSAVE_DELAY_MS, AUTOSAVE_ENABLED, BIG_SHEET_EDITING } from "../lib/constants";
 
 import { BigSheetStore } from "../lib/v2/bigSheet";
 import { sortArea } from "../lib/v2/bigSort";
@@ -22,7 +22,8 @@ import {
   pasteText,
   type Block,
 } from "../lib/v2/bigClipboard";
-import type { SheetRootV2 } from "../lib/v2/root";
+import { NoStorageServerError, type SheetRootV2 } from "../lib/v2/root";
+import { deleteBlobs } from "../lib/v2/blossom";
 import { uploadProgress } from "../lib/v2/progress";
 import type { LibraryEntry } from "../lib/types";
 import type { WorkbookCell, WorkbookDocument } from "../lib/workbook";
@@ -50,8 +51,6 @@ import { cx } from "../lib/utils";
 
 export type BigStatus = "loading" | "saving" | "unsaved" | "saved";
 
-/** Wait this long after the last edit before a big sheet saves itself (each save uploads chunks and asks the signer). */
-const BIG_AUTOSAVE_MS = 4000;
 
 /** The formula engine's number formatter (scientific, accounting, times, dates, [$€-407]...), once it has loaded. */
 let formatter: ((value: number, format: string) => string) | null = null;
@@ -989,12 +988,15 @@ export function BigSheetView({
     setSaving(true);
     let saved = false;
     try {
-      const target = library.bigSheetUpload();
-      if (!target.signer || target.servers.length === 0) throw new Error("Sign in and tick a storage server to save.");
+      const target = library.bigSheetUpload(entry);
+      // Someone without servers of their own saves to the servers that already hold the sheet.
+      const servers = target.servers.length > 0 ? target.servers : store.root.servers;
+      if (servers.length === 0) throw new NoStorageServerError();
       const next = await store.save({
-        servers: target.servers,
-        replicas: target.replicas,
+        servers,
+        replicas: target.servers.length > 0 ? target.replicas : servers.length,
         signer: target.signer,
+        fallbackSigner: target.fallbackSigner,
         onProgress: (event) =>
           uploadProgress.report({
             phase: "uploading",
@@ -1010,6 +1012,8 @@ export function BigSheetView({
       await library.publishBigRoot(entry, next);
       uploadProgress.dismiss();
       saved = true;
+      // Files this save replaced are removed from the servers, signed with the sheet's edit key (no prompt, never blocks).
+      void deleteBlobs(store.publishedBlobs(), { signer: target.signer }).catch(() => {});
       if (!auto) toast("Saved.", "success");
     } catch (error) {
       uploadProgress.dismiss();
@@ -1030,7 +1034,7 @@ export function BigSheetView({
     autosaveTimer.current = window.setTimeout(() => {
       autosaveTimer.current = null;
       void save(true);
-    }, BIG_AUTOSAVE_MS);
+    }, AUTOSAVE_DELAY_MS);
   };
   // What the sheet is doing right now, for the status chip: saving first, then downloading rows, then waiting to be saved.
   const lastStatus = useRef<BigStatus | null>(null);

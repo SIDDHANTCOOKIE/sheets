@@ -18,6 +18,7 @@ import type { ColumnFilter } from "./bigFilter";
 import { ArrayAxis, RunAxis, dropSheetRefs, formulaFromIds, formulaToIds, hasIdRefs, tombstonesFor, type RefContext, type Tombstones } from "./idRefs";
 import { FRAME_TYPE_TAB_INDEX, ROOT_SCHEMA, ROOT_VERSION, resolveChunks, type ChunkEntry, type RootTab, type SheetRootV2 } from "./root";
 import { randomId } from "../utils";
+import { BlobJanitor, type BlobHold } from "./cleanup";
 
 /** A decoded chunk: cells are positional ("<row - chunk start>:<column index>"), rows are its row ids. */
 interface ChunkBody {
@@ -283,6 +284,32 @@ export class BigSheetStore {
         if (head && tab.chunks.length > 0) head.cells = this.fromStoredCells(index, head.cells ?? {});
       });
     }
+    this.janitor.seed(this.blobHolds());
+  }
+
+  // --- old files on the servers ----------------------------------------------------------------
+
+  private readonly janitor = new BlobJanitor();
+
+  /** Every stored file this sheet's chunk lists point at now (chunks, and the index files of long chunk lists). */
+  blobHolds(): BlobHold[] {
+    const servers = [...this.root.servers];
+    const holds = new Map<string, BlobHold>();
+    const add = (ref: { x: string }) => holds.set(ref.x, { x: ref.x, servers });
+    for (const tab of this.tabs) for (const chunk of tab.chunks) add(chunk.ref);
+    for (const tab of this.tabRoots) {
+      if (tab.chunks && !Array.isArray(tab.chunks)) add(tab.chunks.index);
+      if (tab.blob) add(tab.blob);
+    }
+    return [...holds.values()];
+  }
+
+  /**
+   * Call after the root a save returned has been published. Returns the files that earlier saves stopped using
+   * and that are now safe to delete (one save later than they were replaced; none that the sheet still uses).
+   */
+  publishedBlobs(): BlobHold[] {
+    return this.janitor.published(this.blobHolds());
   }
 
   // --- formulas stored by id (spec 4.1) ------------------------------------------------------

@@ -9,7 +9,7 @@ import {
   generateDocKeys,
 } from "./crypto";
 import { createEmptyWorkbook, type WorkbookCell, type WorkbookDocument } from "./workbook";
-import { SheetTooLargeError } from "./v2/root";
+import { NoStorageServerError } from "./v2/root";
 import { fakeBlossom, localSigner } from "./v2/testUtils";
 
 const SERVER = "https://blossom.example";
@@ -49,26 +49,30 @@ describe("sheet crypto", () => {
   it("signs sheet events with the edit key and encrypts with the view key", async () => {
     const keys = generateDocKeys();
     const doc = createEmptyWorkbook("Encrypted test");
+    const net = fakeBlossom();
+    const env = { fetch: net.fetch };
     const event = await buildSheetEvent({
       sheetId: "test",
       document: doc,
       viewKey: keys.viewKey,
       editKey: keys.editKey,
       createdAt: 1,
+      blossom: { servers: ["https://blossom.example"], env },
     });
     expect(event.pubkey).toBe(keys.editPubkey);
     expect(event.kind).toBe(33460);
     expect(event.tags).toContainEqual(["d", "test"]);
     expect(event.tags).toContainEqual(["encrypted", "nip44"]);
     expect(event.tags).toContainEqual(["v", "2"]);
-    expect(event.tags).toContainEqual(["storage", "inline"]);
+    expect(event.tags).toContainEqual(["storage", "blossom"]);
     const decrypted = JSON.parse(decryptWithSecret(event.content, keys.viewKey)) as {
       title: string;
       v: number;
     };
     expect(decrypted.title).toBe("Encrypted test");
     expect(decrypted.v).toBe(2);
-    expect((await decodeSheetEvent(event, keys.viewKey)).title).toBe("Encrypted test");
+    const loaded = await decodeSheetEvent(event, keys.viewKey, undefined, { servers: [], env });
+    expect(loaded.title).toBe("Encrypted test");
   });
 
   it("still reads v1 events written before the v2 format", async () => {
@@ -130,9 +134,17 @@ describe("sheet crypto", () => {
     const v1Content = encryptWithSecret(JSON.stringify(doc), keys.viewKey);
     expect(v1Content.length).toBeGreaterThan(RELAY_CONTENT_LIMIT);
 
-    const event = await buildSheetEvent({ sheetId: "large", document: doc, viewKey: keys.viewKey, editKey: keys.editKey });
+    const net = fakeBlossom();
+    const env = { fetch: net.fetch };
+    const event = await buildSheetEvent({
+      sheetId: "large",
+      document: doc,
+      viewKey: keys.viewKey,
+      editKey: keys.editKey,
+      blossom: { servers: ["https://blossom.example"], env },
+    });
     expect(event.content.length).toBeLessThan(RELAY_CONTENT_LIMIT);
-    const decoded = await decodeSheetEvent(event, keys.viewKey);
+    const decoded = await decodeSheetEvent(event, keys.viewKey, undefined, { servers: [], env });
     expect(Object.keys(decoded.sheets[0].cells)).toHaveLength(4000);
   });
 });
@@ -140,17 +152,17 @@ describe("sheet crypto", () => {
 describe("sheet storage on Blossom", () => {
   const keys = generateDocKeys();
 
-  it("keeps a small sheet inline and never contacts Blossom", async () => {
+  it("stores even a small sheet on Blossom (nothing is saved inline any more)", async () => {
     const net = fakeBlossom();
     const event = await buildSheetEvent({
       sheetId: "small",
       document: createEmptyWorkbook("Small"),
       viewKey: keys.viewKey,
       editKey: keys.editKey,
-      blossom: { servers: [SERVER], signer: localSigner(), env: { fetch: net.fetch } },
+      blossom: { servers: [SERVER], env: { fetch: net.fetch } },
     });
-    expect(event.tags).toContainEqual(["storage", "inline"]);
-    expect(net.uploads).toHaveLength(0);
+    expect(event.tags).toContainEqual(["storage", "blossom"]);
+    expect(net.uploads).toHaveLength(1);
   });
 
   it("stores a large sheet on Blossom and leaves only a small pointer in the event", async () => {
@@ -262,8 +274,8 @@ describe("sheet storage on Blossom", () => {
     const params = { sheetId: "big", document: bigWorkbook(1), viewKey: keys.viewKey, editKey: keys.editKey };
     await expect(
       buildSheetEvent({ ...params, blossom: { servers: [], signer: localSigner(), env: { fetch: net.fetch } } }),
-    ).rejects.toThrow(SheetTooLargeError);
-    await expect(buildSheetEvent(params)).rejects.toThrow(SheetTooLargeError);
+    ).rejects.toThrow(NoStorageServerError);
+    await expect(buildSheetEvent(params)).rejects.toThrow(NoStorageServerError);
     expect(net.uploads).toHaveLength(0);
   });
 

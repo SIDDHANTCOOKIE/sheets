@@ -12,7 +12,9 @@ import { nip19, type Event } from "nostr-tools";
 import type { Sheet } from "../lib/legacy/fortuneFormat";
 import {
   CLIENT_TAG,
+  KIND_APP_DATA,
   KIND_BLOSSOM_SERVERS,
+  UPLOAD_PREFS_D,
   KIND_SHEET,
   KIND_SHEET_GRANT,
   KIND_SHEET_META,
@@ -30,18 +32,21 @@ import {
 } from "../lib/crypto";
 import { importXlsxToBlossom } from "../lib/v2/streamImport";
 import {
+  confirmStored,
   coordinateFor,
   fetchBlossomServers,
   fetchEvents,
   fetchLatestEvent,
+  fetchUploadPrefs,
   fetchUserRelays,
   parseCoordinate,
   publishEvent,
   subscribeSheet,
 } from "../lib/nostr";
 import { createWorkbookFromFortune } from "../lib/workbook";
-import { BlobUnavailableError, SheetTooLargeError, SheetTooLargeToOpenError, type SheetRootV2 } from "../lib/v2/root";
-import { mergeServers } from "../lib/v2/blossom";
+import { BlobUnavailableError, NoStorageServerError, SheetTooLargeToOpenError, type SheetRootV2 } from "../lib/v2/root";
+import { deleteBlobs, editKeySigner, mergeServers } from "../lib/v2/blossom";
+import { BlobJanitor, holdsOfMemory, type BlobHold } from "../lib/v2/cleanup";
 import { uploadProgress } from "../lib/v2/progress";
 import { templateById } from "../lib/templates";
 import {
@@ -66,7 +71,11 @@ import type {
   SheetIndexPayload,
   SheetMetaPayload,
 } from "../lib/types";
+import type { FileSigner } from "@formstr/drive-sdk";
 import { useAuth, type ActiveSigner } from "./AuthProvider";
+
+/** Shown when a relay accepted a save but does not hold it when asked. */
+const NOT_STORED_MESSAGE = "A relay said it saved your sheet but doesn't have it. Your work is safe on this device; we'll try again.";
 import { useProfiles } from "./ProfileProvider";
 
 interface LibraryContextValue {
@@ -109,8 +118,8 @@ interface LibraryContextValue {
   /** Which servers uploads go to, and whether to keep a second copy. Stored on this device. */
   uploadPrefs: UploadPrefs;
   saveUploadPrefs: (prefs: UploadPrefs) => void;
-  /** Where a big sheet's edited chunks are uploaded, and who signs. */
-  bigSheetUpload: () => { servers: string[]; replicas: number; signer?: ActiveSigner };
+  /** Where a sheet's edited chunks are uploaded, and who signs (its own edit key; the user's signer only if the servers refuse that). */
+  bigSheetUpload: (entry: LibraryEntry) => { servers: string[]; replicas: number; signer: FileSigner; fallbackSigner?: FileSigner };
   /** Signs a big sheet's updated root with its edit key and publishes it. */
   publishBigRoot: (entry: LibraryEntry, root: SheetRootV2) => Promise<void>;
 }
@@ -340,15 +349,43 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     const prefs = pubkey ? loadUploadPrefs(pubkey) : { off: [] };
     prefsRef.current = prefs;
     setUploadPrefsState(prefs);
-  }, [pubkey]);
+    if (!pubkey) return;
+    // The ticks also live on the account (so a new device keeps them): take that copy when it is newer.
+    let stopped = false;
+    void fetchUploadPrefs(relays, pubkey)
+      .then((remote) => {
+        if (stopped || !remote || remote.at <= (prefsRef.current.at ?? 0)) return;
+        const next = { off: remote.off, at: remote.at };
+        prefsRef.current = next;
+        setUploadPrefsState(next);
+        persistUploadPrefs(pubkey, next);
+      })
+      .catch(() => {});
+    return () => {
+      stopped = true;
+    };
+  }, [pubkey, relays]);
 
   const saveUploadPrefs = useCallback(
     (prefs: UploadPrefs) => {
-      prefsRef.current = prefs;
-      setUploadPrefsState(prefs);
-      if (pubkey) persistUploadPrefs(pubkey, prefs);
+      const next = { off: prefs.off, at: Math.floor(Date.now() / 1000) };
+      prefsRef.current = next;
+      setUploadPrefsState(next);
+      if (!pubkey) return;
+      persistUploadPrefs(pubkey, next);
+      // Publish the choice to the account, unless it is unchanged. Failing is fine: the device copy still applies.
+      if (!signer) return;
+      void signer
+        .signEvent({
+          kind: KIND_APP_DATA,
+          created_at: next.at,
+          tags: [["d", UPLOAD_PREFS_D], ...next.off.map((url) => ["off", url])],
+          content: "",
+        })
+        .then((event) => publishEvent(event, relays))
+        .catch(() => {});
     },
-    [pubkey],
+    [pubkey, relays, signer],
   );
 
   const reuseFor = useCallback((coordinate: string) => {
@@ -449,12 +486,23 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     };
   }, [entries, noteSize, relays]);
 
+  /** Servers that already hold some of this sheet's blobs (what a share-link editor without servers of their own uploads to). */
+  const holdersFor = useCallback((coordinate: string) => {
+    const urls = new Set<string>();
+    for (const tab of reuseRef.current.get(coordinate)?.values() ?? []) {
+      for (const chunk of tab) chunk.servers.forEach((url) => urls.add(url));
+    }
+    return [...urls];
+  }, []);
+
   const buildEvent = useCallback(
     async (coordinate: string, params: Omit<Parameters<typeof buildSheetEvent>[0], "blossom">) => {
       const attempt = (servers: string[]) => {
         // Unticked servers are never uploaded to (they are still used to read sheets).
         const { off } = prefsRef.current;
-        const targets = servers.filter((url) => !off.includes(url));
+        const ticked = servers.filter((url) => !off.includes(url));
+        // Someone with no servers of their own (a share link) uploads to where the sheet already lives.
+        const targets = ticked.length > 0 ? ticked : holdersFor(coordinate);
         return buildSheetEvent({
           ...params,
           onSize: (bytes) => noteSize(coordinate, bytes),
@@ -462,6 +510,8 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
             servers: targets,
             // Every ticked server gets every blob.
             replicas: targets.length,
+            // Signed-in users sign uploads with their own account (servers such as blossom.formstr.app only accept known
+            // accounts, like Formstr Drive); someone with only a share link signs with the sheet's edit key.
             signer: signer ?? undefined,
             reuse: reuseFor(coordinate),
             onProgress: uploadProgress.report,
@@ -471,13 +521,13 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       try {
         return await attempt(serversRef.current);
       } catch (error) {
-        if (!(error instanceof SheetTooLargeError)) throw error;
+        if (!(error instanceof NoStorageServerError)) throw error;
         const servers = await fetchServers();
         if (servers.length === 0) throw error;
         return attempt(servers);
       }
     },
-    [fetchServers, noteSize, reuseFor, signer],
+    [fetchServers, holdersFor, noteSize, reuseFor, signer],
   );
 
   const persistEntry = useCallback(
@@ -699,16 +749,16 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       const servers = serversRef.current.length > 0 ? serversRef.current : await fetchServers();
       // Unticked servers are never uploaded to; every ticked one gets every blob.
       const targets = servers.filter((url) => !prefsRef.current.off.includes(url));
+      const keys = generateDocKeys();
+      const id = randomId(12);
       const { root, summary } = await importXlsxToBlossom(file, {
         title,
         servers: targets,
         replicas: targets.length,
-        signer,
+        signer: signer ?? editKeySigner(keys.editKey),
         onProgress: uploadProgress.report,
         signal,
       });
-      const keys = generateDocKeys();
-      const id = randomId(12);
       const coordinate = coordinateFor(keys.editPubkey, id);
       const event = sheetEventFromRoot({ sheetId: id, viewKey: keys.viewKey, editKey: keys.editKey }, root);
       // No local copy of a streamed sheet exists (it would not fit), so the event must reach a relay.
@@ -745,10 +795,19 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     [fetchServers, persistEntry, profileFor, pubkey, relays, replaceEntries, signer],
   );
 
-  const bigSheetUpload = useCallback(() => {
-    const targets = serversRef.current.filter((url) => !prefsRef.current.off.includes(url));
-    return { servers: targets, replicas: targets.length, signer: signer ?? undefined };
-  }, [signer]);
+  const bigSheetUpload = useCallback(
+    (entry: LibraryEntry) => {
+      if (!entry.editKey) throw new Error("You can only view this sheet.");
+      const ticked = serversRef.current.filter((url) => !prefsRef.current.off.includes(url));
+      const targets = ticked.length > 0 ? ticked : holdersFor(entry.coordinate);
+      return {
+        servers: targets,
+        replicas: targets.length,
+        signer: signer ?? editKeySigner(entry.editKey),
+      };
+    },
+    [holdersFor, signer],
+  );
 
   const publishBigRoot = useCallback(
     async (entry: LibraryEntry, root: SheetRootV2) => {
@@ -756,7 +815,8 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       const previous = entry.lastEventAt ? Math.floor(entry.lastEventAt / 1000) : 0;
       const createdAt = Math.max(Math.floor(Date.now() / 1000), previous + 1);
       const event = sheetEventFromRoot({ sheetId: entry.id, viewKey: entry.viewKey, editKey: entry.editKey, createdAt }, root);
-      await publishEvent(event, relays);
+      const result = await publishEvent(event, relays);
+      if ((await confirmStored(event, result.relays)) === "missing") throw new Error(NOT_STORED_MESSAGE);
       replaceEntries(
         entriesRef.current.map((item) =>
           item.coordinate === entry.coordinate
@@ -953,9 +1013,27 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     [relays, reuseFor],
   );
 
+  // After a save is published, the files it replaced are deleted from the servers (one save later; see BlobJanitor).
+  const janitorsRef = useRef(new Map<string, BlobJanitor>());
+  const cleanUpAfterSave = useCallback(
+    async (entry: LibraryEntry, before: BlobHold[], tabIds: string[]) => {
+      if (!entry.editKey) return;
+      let janitor = janitorsRef.current.get(entry.coordinate);
+      if (!janitor) {
+        janitor = new BlobJanitor();
+        janitorsRef.current.set(entry.coordinate, janitor);
+      }
+      janitor.seed(before);
+      const due = janitor.published(holdsOfMemory(reuseFor(entry.coordinate), tabIds));
+      if (due.length > 0) await deleteBlobs(due, { signer: signer ?? editKeySigner(entry.editKey) });
+    },
+    [reuseFor, signer],
+  );
+
   const saveDocument = useCallback(
     async (entry: LibraryEntry, document: SheetDocument) => {
       if (!entry.editKey) throw new Error("You have view-only access to this sheet.");
+      const before = holdsOfMemory(reuseFor(entry.coordinate));
       const now = Date.now();
       const nextDocument: SheetDocument = { ...document, updatedAt: now };
       const createdAt = Math.max(
@@ -985,12 +1063,15 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
 
       try {
         const result = await publishEvent(event, relays);
+        // "Saved" means a relay was asked and has it, not only that it said yes.
+        if ((await confirmStored(event, result.relays)) === "missing") throw new Error(NOT_STORED_MESSAGE);
         saveDocCache(entry, nextDocument, {
           savedAt: now,
           eventCreatedAt: event.created_at * 1000,
           eventId: event.id,
           pending: false,
         });
+        void cleanUpAfterSave(entry, before, nextDocument.sheets.map((sheet) => sheet.id)).catch(() => {});
         const next = entriesRef.current.map((item) =>
           item.coordinate === entry.coordinate
             ? {
@@ -1020,7 +1101,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         throw err;
       }
     },
-    [buildEvent, relays, replaceEntries],
+    [buildEvent, cleanUpAfterSave, relays, replaceEntries, reuseFor],
   );
 
   const updateTitle = useCallback(

@@ -21,11 +21,11 @@ function workbook(tabs: number, rows: number, cols = 10): WorkbookDocument {
 }
 
 describe("measureWorkbook", () => {
-  it("reports a small sheet as stored inside the event", async () => {
+  it("reports even a small sheet as stored on Blossom (nothing is saved inline any more)", async () => {
     const info = await measureWorkbook(workbook(1, 5));
-    expect(info.storage).toBe("inline");
-    expect(info.blobCount).toBe(0);
-    expect(info.blobBytes).toBe(0);
+    expect(info.storage).toBe("blossom");
+    expect(info.blobCount).toBe(1);
+    expect(info.blobBytes).toBeGreaterThan(0);
     expect(info.cells).toBe(50);
     expect(info.tabs).toHaveLength(1);
     expect(info.eventBytes).toBeGreaterThan(0);

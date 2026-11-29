@@ -30,6 +30,12 @@ export interface FakeBlossom {
   maxAuthHeader: Map<string, number>;
   /** Per-origin count of upcoming PUTs that answer 503 before the server recovers. */
   flaky: Map<string, number>;
+  /** Who uploaded each blob (the pubkey that signed the authorization), by hash. A delete must come from the same key. */
+  owners: Map<string, string>;
+  /** Per-origin set of pubkeys that may upload; any other signer gets a 403 (a server that only knows some accounts). */
+  onlyKeys: Map<string, Set<string>>;
+  /** Every accepted DELETE, in order. */
+  deletes: { origin: string; hash: string }[];
   /** PUT attempts seen, including failed ones. */
   attempts: { origin: string }[];
   /** BUD-06 HEAD /upload preflights seen. */
@@ -45,6 +51,17 @@ export function fakeBlossom(): FakeBlossom {
   const flaky = new Map<string, number>();
   const maxAuthHeader = new Map<string, number>();
   const attempts: FakeBlossom["attempts"] = [];
+  const owners = new Map<string, string>();
+  const onlyKeys = new Map<string, Set<string>>();
+  const deletes: FakeBlossom["deletes"] = [];
+  const signerOf = (header: string | null): string | null => {
+    try {
+      const event = JSON.parse(atob((header ?? "").replace(/^Nostr /, ""))) as { pubkey?: string };
+      return event.pubkey ?? null;
+    } catch {
+      return null;
+    }
+  };
   const preflights: FakeBlossom["preflights"] = [];
 
   const handler = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
@@ -72,12 +89,16 @@ export function fakeBlossom(): FakeBlossom {
         flaky.set(url.origin, failing - 1);
         return new Response("busy", { status: 503 });
       }
+      const allowed = onlyKeys.get(url.origin);
+      const pubkey = signerOf(headers.get("authorization"));
+      if (allowed && (!pubkey || !allowed.has(pubkey))) return new Response("unknown key", { status: 403 });
       const bytes = new Uint8Array(init?.body as ArrayBuffer);
       const hash = await sha256Hex(bytes);
       const limit = limits.get(url.origin);
       if (limit !== undefined && bytes.byteLength > limit) return new Response("too large", { status: 413 });
       if (headers.get("x-sha-256") !== hash) return new Response("hash mismatch", { status: 400 });
       store.set(hash, bytes);
+      if (pubkey && !owners.has(hash)) owners.set(hash, pubkey);
       uploads.push({ origin: url.origin, hash, authorization: headers.get("authorization") });
       return new Response("{}", { status: 200 });
     }
@@ -87,8 +108,16 @@ export function fakeBlossom(): FakeBlossom {
       if (!bytes) return new Response("not found", { status: 404 });
       return new Response(method === "HEAD" ? null : (bytes.slice() as BufferSource), { status: 200 });
     }
+    if (method === "DELETE") {
+      if (!store.has(hash)) return new Response("not found", { status: 404 });
+      const pubkey = signerOf(headers.get("authorization"));
+      if (!pubkey || owners.get(hash) !== pubkey) return new Response("not yours", { status: 403 });
+      store.delete(hash);
+      deletes.push({ origin: url.origin, hash });
+      return new Response("{}", { status: 200 });
+    }
     return new Response("unsupported", { status: 405 });
   };
 
-  return { fetch: handler as typeof fetch, stores, uploads, down, limits, preflights, flaky, attempts, maxAuthHeader };
+  return { fetch: handler as typeof fetch, stores, uploads, down, limits, preflights, flaky, attempts, maxAuthHeader, owners, onlyKeys, deletes };
 }

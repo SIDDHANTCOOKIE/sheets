@@ -13,13 +13,11 @@ import { normalizeWorkbook } from "./workbook";
 import type { FileSigner } from "@formstr/drive-sdk";
 import {
   FRAME_TYPE_TAB_INDEX,
-  INLINE_MAX_BYTES,
+  NoStorageServerError,
   ROOT_MAX_BYTES,
   ROOT_VERSION,
-  SheetTooLargeError,
   assertOpenable,
   buildBlossomRoot,
-  buildInlineRoot,
   isSheetRootV2,
   parseRootV2,
   rootSize,
@@ -37,6 +35,7 @@ import {
   PayloadTooLargeError,
   chunkLimitFor,
   downloadTabBody,
+  editKeySigner,
   learnServerLimit,
   prepareTab,
   sanitizeServers,
@@ -53,15 +52,17 @@ export interface BlossomContext {
   servers: string[];
   /** How many of `servers` each blob is copied to. The app passes all of them. Defaults to one. */
   replicas?: number;
-  /** Signs the upload authorization. Required to save sheets that do not fit inline. */
+  /** Signs the upload authorization. Defaults to the sheet's own edit key (no prompt). */
   signer?: FileSigner;
+  /** The user's own signer: used once, with a prompt, when the servers refuse the edit key. */
+  fallbackSigner?: FileSigner;
   /**
    * What is known to be on Blossom for this sheet, by tab id. Read to skip unchanged chunks (an
    * identical plaintext hash), and updated after a successful save or load.
    */
   reuse?: Map<string, TabMemory>;
   env?: BlossomEnv;
-  /** Told how the upload is going (shown as the upload card). Silent for inline saves. */
+  /** Told how the upload is going (shown as the upload card). */
   onProgress?: (progress: UploadProgress) => void;
   /** Root size above which chunk lists move into index blobs. Defaults to the 48 KB limit; for tests. */
   rootMaxBytes?: number;
@@ -107,11 +108,13 @@ const MAX_PLAN_ATTEMPTS = 8;
 async function buildBlossomRootFor(
   doc: SheetDocument,
   context: BlossomContext | undefined,
-  inlineBytes: number,
+  editKey: string,
 ): Promise<SheetRootV2> {
   const servers = sanitizeServers(context?.servers ?? []);
-  if (!context?.signer || servers.length === 0) throw new SheetTooLargeError(inlineBytes);
-  const signer = context.signer;
+  if (!context || servers.length === 0) throw new NoStorageServerError();
+  // Uploads are signed with the sheet's own edit key unless the caller gave another signer.
+  const signer = context.signer ?? editKeySigner(editKey);
+  const fallbackSigner = context.fallbackSigner;
 
   const replicas = Math.max(1, context.replicas ?? MAX_REPLICAS);
   const needed = Math.min(replicas, servers.length);
@@ -134,6 +137,7 @@ async function buildBlossomRootFor(
     uploadFrames(frames, {
       servers,
       signer,
+      fallbackSigner,
       replicas,
       ...context.env,
       onProgress: (event) => {
@@ -274,10 +278,10 @@ export function storedBytesOfEvent(event: Pick<Event, "content">, viewKey: strin
 }
 
 /**
- * Builds the sheet event as a v2 root. A sheet whose compressed root fits in 32 KB
- * stays inline in the event; a larger one has its tabs encrypted and uploaded to
- * the user's Blossom servers, and the event only points at them. Throws
- * SheetTooLargeError when a sheet needs Blossom but no server/signer is available.
+ * Builds the sheet event as a v2 root. Every sheet is stored on Blossom: its tabs are cut into
+ * chunks, encrypted and uploaded (signed with the sheet's edit key), and the event only points at
+ * them. Throws NoStorageServerError when there is no server to upload to. (Old sheets stored
+ * inline in the event are still read; nothing writes that format any more.)
  */
 export async function buildSheetEvent(params: {
   sheetId: string;
@@ -290,28 +294,23 @@ export async function buildSheetEvent(params: {
   onSize?: (bytes: number) => void;
 }): Promise<Event> {
   const createdAt = params.createdAt ?? Math.floor(Date.now() / 1000);
-  const inlineRoot = await buildInlineRoot(params.document);
-  const inlineBytes = rootSize(inlineRoot);
-  const rootValue =
-    inlineBytes <= INLINE_MAX_BYTES
-      ? inlineRoot
-      : await buildBlossomRootFor(params.document, params.blossom, inlineBytes).catch((error: unknown) => {
-          // A missing server list is retried by the caller; anything else is a failed upload.
-          if (!(error instanceof SheetTooLargeError)) {
-            params.blossom?.onProgress?.({
-              phase: "error",
-              message: "The upload did not finish.",
-              error: error instanceof Error ? error.message : String(error),
-              tabs: [],
-              bytesDone: 0,
-              bytesTotal: 0,
-              blobsDone: 0,
-              blobsTotal: 0,
-              servers: params.blossom.servers,
-            });
-          }
-          throw error;
-        });
+  const rootValue = await buildBlossomRootFor(params.document, params.blossom, params.editKey).catch((error: unknown) => {
+    // A missing server list is retried by the caller; anything else is a failed upload.
+    if (!(error instanceof NoStorageServerError)) {
+      params.blossom?.onProgress?.({
+        phase: "error",
+        message: "The upload did not finish.",
+        error: error instanceof Error ? error.message : String(error),
+        tabs: [],
+        bytesDone: 0,
+        bytesTotal: 0,
+        blobsDone: 0,
+        blobsTotal: 0,
+        servers: params.blossom?.servers ?? [],
+      });
+    }
+    throw error;
+  });
   params.onSize?.(storedBytesOf(rootValue));
   return sheetEventFromRoot({ ...params, createdAt }, rootValue);
 }

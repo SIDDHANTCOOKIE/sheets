@@ -4,9 +4,7 @@ import { DEFAULT_CHUNK_SIZE } from "@formstr/drive-sdk";
 import type { WorkbookDocument } from "../workbook";
 import { MAX_CHUNK_BYTES, planTab, type PlannedChunk } from "./chunks";
 import {
-  INLINE_MAX_BYTES,
   buildBlossomRoot,
-  buildInlineRoot,
   rootSize,
   type BlobRef,
   type ChunkEntry,
@@ -61,11 +59,7 @@ export async function measureWorkbook(doc: WorkbookDocument): Promise<FileInfo> 
   }));
   const base = { tabs, cells: tabs.reduce((sum, tab) => sum + tab.cells, 0), rawBytes: utf8.encode(JSON.stringify(doc)).length };
 
-  const inline = rootSize(await buildInlineRoot(doc));
-  if (inline <= INLINE_MAX_BYTES) {
-    return { ...base, storage: "inline", eventBytes: inline, blobBytes: 0, blobCount: 0 };
-  }
-
+  // Every sheet is stored on Blossom now (old sheets saved inline move there on their next save).
   // The event only holds pointers; size it with placeholder refs of the same shape.
   const placeholder = (chunk: { size: number }): BlobRef => ({
     x: "0".repeat(64),

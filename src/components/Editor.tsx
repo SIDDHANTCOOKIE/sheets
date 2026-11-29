@@ -21,9 +21,9 @@ import {
   Share2,
   Trash2,
 } from "lucide-react";
-import { AUTOSAVE_ENABLED } from "../lib/constants";
+import { AUTOSAVE_DELAY_MS, AUTOSAVE_ENABLED } from "../lib/constants";
 import type { BigSheetStore } from "../lib/v2/bigSheet";
-import { OPEN_MAX_CELLS, SheetTooLargeToOpenError, type SheetRootV2, type SheetSize } from "../lib/v2/root";
+import { NoStorageServerError, OPEN_MAX_CELLS, SheetTooLargeToOpenError, type SheetRootV2, type SheetSize } from "../lib/v2/root";
 import { BigSheetView, type BigStatus } from "./BigSheetView";
 import { Avatar } from "./Avatar";
 import { Dialog } from "./Dialog";
@@ -152,6 +152,9 @@ export function Editor() {
   const remoteCheckRef = useRef(false);
   const saveNowRef = useRef<() => Promise<void>>(async () => {});
   const scheduleSaveRef = useRef<() => void>(() => {});
+  const askedForServerRef = useRef(false);
+  const authPubkeyRef = useRef(auth.pubkey);
+  authPubkeyRef.current = auth.pubkey;
   /** Goes up with every title edit, so a save can tell that the title changed while it was running. */
   const titleSeqRef = useRef(0);
 
@@ -241,6 +244,11 @@ export function Editor() {
       dirtyRef.current = true;
       setDirty(true);
       updateSaveState("offline");
+      // Every sheet is stored on storage servers: with none set up, saving is blocked until one is ticked (asked once).
+      if (err instanceof NoStorageServerError && authPubkeyRef.current && !askedForServerRef.current) {
+        askedForServerRef.current = true;
+        setStorageOpen(true);
+      }
       toast(
         err instanceof Error ? err.message : "Saved on this device. We'll retry when relays respond.",
         "error",
@@ -265,7 +273,7 @@ export function Editor() {
     saveTimerRef.current = window.setTimeout(() => {
       saveTimerRef.current = null;
       void saveNowRef.current();
-    }, 1400);
+    }, AUTOSAVE_DELAY_MS);
   }, [updateSaveState]);
   scheduleSaveRef.current = scheduleSave;
 

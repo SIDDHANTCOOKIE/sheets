@@ -3,6 +3,8 @@
 // Encryption and HTTP are @formstr/drive-sdk's (the NIP-FS segmented AES-GCM
 // format Formstr Drive uses), so the blob format is shared across Formstr apps.
 
+import { finalizeEvent, getPublicKey } from "nostr-tools";
+import { hexToBytes } from "nostr-tools/utils";
 import {
   createBlossomAuthorization,
   createFetchBlossomTransport,
@@ -204,7 +206,10 @@ export async function uploadFrames(frames: Uint8Array[], options: UploadOptions)
 
 export interface UploadOptions extends BlossomEnv {
   servers: readonly string[];
+  /** Signs the upload authorization. Sheets sign with their own edit key (see editKeySigner). */
   signer: FileSigner;
+  /** Tried once, with a fresh authorization, when the servers refuse (401/403) the key in `signer`. */
+  fallbackSigner?: FileSigner;
   replicas?: number;
   /** Called as bytes go out (when the transport reports them) and after each blob is stored. */
   onProgress?: (event: { blobsDone: number; bytesDone: number; bytesTotal: number; server: string }) => void;
@@ -248,8 +253,37 @@ export async function preflightChunkSize(servers: readonly string[], size: numbe
   }
 }
 
-/** Uploads staged blobs, in order, under as few signed authorizations as the servers allow (usually one). */
+/**
+ * A signer for a sheet's own edit key. Uploads and deletes are signed with it, so saving never asks the
+ * user's signer, and a person with only a share link (who holds the edit key) can still save.
+ */
+export function editKeySigner(editKeyHex: string): FileSigner {
+  const secret = hexToBytes(editKeyHex);
+  return {
+    getPublicKey: async () => getPublicKey(secret),
+    signEvent: async (template) => finalizeEvent(template, secret),
+  };
+}
+
+/** True when the servers refused the key that signed an upload (not a network or size problem). */
+export function refusedTheKey(error: unknown): boolean {
+  return error instanceof BlobUnavailableError && error.statuses.some((status) => status === 401 || status === 403);
+}
+
+/**
+ * Uploads staged blobs, in order, under as few signed authorizations as the servers allow (usually one).
+ * When the servers refuse the signing key and a `fallbackSigner` is given, everything is sent again once with it.
+ */
 export async function uploadStaged(items: StagedBlob[], options: UploadOptions): Promise<UploadedBlob[]> {
+  try {
+    return await uploadStagedWith(items, options);
+  } catch (error) {
+    if (!options.fallbackSigner || !refusedTheKey(error)) throw error;
+    return uploadStagedWith(items, { ...options, signer: options.fallbackSigner, fallbackSigner: undefined });
+  }
+}
+
+async function uploadStagedWith(items: StagedBlob[], options: UploadOptions): Promise<UploadedBlob[]> {
   const servers = sanitizeServers(options.servers);
   if (servers.length === 0) throw new BlobUnavailableError("No Blossom server is configured.");
   if (items.length === 0) return [];
@@ -313,6 +347,7 @@ export async function uploadStaged(items: StagedBlob[], options: UploadOptions):
     const bytes = new Uint8Array(await staged[index].arrayBuffer());
     const accepted: string[] = [];
     const failures: string[] = [];
+    const statuses: number[] = [];
     for (const server of servers) {
       if (accepted.length >= copies) break;
       let lastError: unknown;
@@ -331,6 +366,7 @@ export async function uploadStaged(items: StagedBlob[], options: UploadOptions):
           const status = (error as { status?: unknown }).status;
           if (status === 413) throw new PayloadTooLargeError(server, ref.n);
           lastError = error;
+          if (typeof status === "number") statuses.push(status);
           if (typeof status === "number" && PERMANENT_STATUSES.has(status)) break;
           if (attempt < UPLOAD_ATTEMPTS) await sleep(RETRY_DELAY_MS);
         }
@@ -344,7 +380,7 @@ export async function uploadStaged(items: StagedBlob[], options: UploadOptions):
       }
     }
     if (accepted.length === 0) {
-      throw new BlobUnavailableError(`Couldn't upload to any Blossom server. ${failures.join("; ")}`);
+      throw new BlobUnavailableError(`Couldn't upload to ${failures.join("; ")}`, statuses);
     }
     uploaded.push({ servers: accepted, ref });
   }
@@ -380,4 +416,42 @@ export async function downloadTabBody(
     }
   }
   throw new BlobUnavailableError(`Couldn't load this sheet from any Blossom server. ${failures.join("; ")}`);
+}
+
+/**
+ * BUD-02 delete of files a save no longer uses, signed with the sheet's edit key (never a prompt).
+ * Best effort: a server that refuses (the file was uploaded with another key) or is down is skipped; a file that is
+ * already gone counts as deleted. One authorization covers a batch of hashes, like uploads do.
+ */
+export async function deleteBlobs(
+  holds: readonly { x: string; servers: readonly string[] }[],
+  options: { signer: FileSigner; fetch?: typeof fetch; now?: () => number },
+): Promise<{ deleted: number; failed: number }> {
+  const result = { deleted: 0, failed: 0 };
+  if (holds.length === 0) return result;
+  const transport = createFetchBlossomTransport(options.fetch);
+  const remove = transport.delete;
+  if (!remove) return { deleted: 0, failed: holds.length };
+  const now = options.now ?? (() => Math.floor(Date.now() / 1000));
+  for (let from = 0; from < holds.length; from += SAFE_AUTH_HASHES) {
+    const batch = holds.slice(from, from + SAFE_AUTH_HASHES);
+    let authorization: string;
+    try {
+      authorization = await createBlossomAuthorization(options.signer, "delete", batch.map((hold) => hold.x), "Delete replaced spreadsheet data", 300, now);
+    } catch {
+      result.failed += batch.length;
+      continue;
+    }
+    for (const hold of batch) {
+      for (const server of sanitizeServers(hold.servers)) {
+        try {
+          await remove.call(transport, { server, hash: hold.x, authorization });
+          result.deleted++;
+        } catch {
+          result.failed++;
+        }
+      }
+    }
+  }
+  return result;
 }

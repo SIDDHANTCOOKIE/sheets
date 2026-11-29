@@ -75,7 +75,7 @@ export function FileInfoDialog({
             <dd>
               {info.storage === "blossom"
                 ? `Encrypted on Blossom: ${info.blobCount} ${info.blobCount === 1 ? "file" : "files"}, plus a ${formatBytes(info.eventBytes)} pointer in the Nostr event`
-                : "Inside the Nostr event (small enough, so no storage server is needed)"}
+                : "Inside the Nostr event (old format; it moves to your storage servers on the next save)"}
             </dd>
 
             {info.storage === "blossom" && (
