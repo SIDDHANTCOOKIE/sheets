@@ -3587,3 +3587,12 @@ pre {
 .big-sheet-calc:disabled { opacity: 0.5; cursor: default; }
 
 .big-filter-swatch { width: 16px; height: 16px; border-radius: 4px; border: 1px solid rgba(128, 128, 128, 0.5); flex: none; }
+
+/* Live collaboration: who else is in the sheet. */
+.big-sheet-peers { display: inline-flex; align-items: center; margin-left: 8px; }
+.big-sheet-peer {
+  width: 22px; height: 22px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center;
+  color: #fff; font-size: 11px; font-weight: 700; border: 2px solid var(--surface, #fff); margin-left: -6px;
+}
+.big-sheet-peer:first-child { margin-left: 0; }
+.big-sheet-peer.is-more { background: var(--muted, #666); }

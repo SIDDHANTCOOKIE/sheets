@@ -2,7 +2,8 @@
 // rows on screen and only the chunks holding them are downloaded (BigSheetStore), so an 11M-cell
 // sheet scrolls in a normal browser tab. Editing is switched by BIG_SHEET_EDITING.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { addBorder, columnName, Grid, type BorderType, type GridData, type Selection } from "@formstr/sheets-grid";
+import { addBorder, columnName, Grid, type BorderType, type GridData, type GridPeer, type Selection } from "@formstr/sheets-grid";
+import { useSheetCollab } from "../lib/collab/useSheetCollab";
 import { AlertTriangle, Loader2, Save } from "lucide-react";
 import { AUTOSAVE_DELAY_MS, AUTOSAVE_ENABLED, BIG_SHEET_EDITING } from "../lib/constants";
 
@@ -171,6 +172,10 @@ export function BigSheetView({
     onDirtyChange: (dirty: boolean) => void;
     save: () => Promise<void>;
     saving: boolean;
+    /** Live collaboration: someone changed rows, columns or tabs and saved; open the latest saved version. */
+    reloadLatest?: () => void;
+    /** Live collaboration: are other people in the sheet right now (then their saves are not loaded over this one)? */
+    onPeers?: (count: number) => void;
   };
 }) {
   const library = useLibrary();
@@ -181,7 +186,10 @@ export function BigSheetView({
   const serversRef = useRef(library.blossomServers);
   // A small sheet comes as a document and is held in memory; a big one comes as a root and is read a chunk at a time.
   const store = useMemo(() => (document ? BigSheetStore.fromDocument(document) : new BigSheetStore(root as SheetRootV2, serversRef.current)), [root, document]);
-  const [ready, setReady] = useState(false);
+  // Ready means *this* store has opened: when the sheet is replaced (a newer version loaded), the new store starts
+  // not ready, so everything built on the old one (the grid) is rebuilt once it opens.
+  const [openedStore, setOpenedStore] = useState<BigSheetStore | null>(null);
+  const ready = openedStore === store;
   const [openError, setOpenError] = useState("");
   const [tab, setTab] = useState(0);
   const [version, setVersion] = useState(0);
@@ -230,13 +238,12 @@ export function BigSheetView({
 
   useEffect(() => {
     let cancelled = false;
-    setReady(false);
     store
       .open()
       .then(() => {
         if (cancelled) return;
         setTab(store.activeTab());
-        setReady(true);
+        setOpenedStore(store);
       })
       .catch((error) => !cancelled && setOpenError(error instanceof Error ? error.message : String(error)));
     // Toolbar state (undo/redo, dirty count) follows the store; the grid redraws itself.
@@ -307,6 +314,55 @@ export function BigSheetView({
   }, [ready, store, index]);
 
   const range = selection?.ranges[selection.ranges.length - 1] ?? null;
+
+  // Live collaboration (the Formstr Pages design): others' edits arrive as they type, their selections show in colour.
+  const peersRef = useRef<GridPeer[]>([]);
+  const saveRef = useRef<() => Promise<void>>(async () => {});
+  const structureSavedRef = useRef<() => void>(() => {});
+  const collab = useSheetCollab({
+    entry,
+    store,
+    ready,
+    relays: auth.relays,
+    signer: auth.signer ?? null,
+    onRemoteCells: (cells) => {
+      void refreshRef.current(cells.map(pointRect));
+      setVersion((n) => n + 1);
+      gridRef.current?.schedule();
+    },
+    onReloadNeeded: () => {
+      if (host?.reloadLatest) host.reloadLatest();
+      else toast("Someone changed rows, columns or tabs. Reopen the sheet to see it.", "info");
+    },
+    onLocalStructure: () => {
+      // Saved first, so the others reload a version that has it.
+      void saveRef.current().then(() => structureSavedRef.current());
+    },
+  });
+  structureSavedRef.current = collab.structureSaved;
+  const currentTabId = store.tabs[tab] ? store.tabMeta(tab).id : null;
+  useEffect(() => {
+    collab.setPresence(currentTabId, range ? { r1: range.r1, c1: range.c1, r2: range.r2, c2: range.c2 } : null);
+  }, [collab.setPresence, currentTabId, range?.r1, range?.c1, range?.r2, range?.c2]); // eslint-disable-line react-hooks/exhaustive-deps
+  const peerName = useCallback(
+    (pubkey: string | null) => {
+      if (!pubkey) return "Someone";
+      const profile = profiles.profiles.get(pubkey);
+      return profile?.displayName || profile?.name || shortNpub(pubkey);
+    },
+    [profiles.profiles],
+  );
+  useEffect(() => {
+    const known = collab.peers.map((peer) => peer.pubkey).filter((key): key is string => !!key);
+    if (known.length > 0) void profiles.ensureProfiles(known);
+  }, [collab.peers]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    peersRef.current = collab.peers
+      .filter((peer) => peer.tabId === currentTabId && peer.selection)
+      .map((peer) => ({ ...peer.selection!, color: colorFromString(peer.pubkey ?? peer.sessionPubkey).fg, label: peerName(peer.pubkey) }));
+    gridRef.current?.schedule();
+  }, [collab.peers, currentTabId, peerName]);
+  useEffect(() => host?.onPeers?.(collab.peers.length), [collab.peers.length]); // eslint-disable-line react-hooks/exhaustive-deps
   const active = selection?.active ?? null;
 
   const editRange = useCallback(
@@ -377,6 +433,7 @@ export function BigSheetView({
       },
       onContextMenu: (info) => setMenu({ x: info.x, y: info.y }),
       images: () => store.tabs[live.current.tab]?.layout.images ?? [],
+      peers: () => peersRef.current,
       onImageChange: (id, change) => {
         if (!live.current.canEdit) return;
         const tabNo = live.current.tab;
@@ -960,12 +1017,13 @@ export function BigSheetView({
   // A small sheet's editor learns about the store and about unsaved changes.
   useEffect(() => host?.onStore(store), [host?.onStore, store]); // eslint-disable-line react-hooks/exhaustive-deps
   const wasDirty = useRef(false);
-  const seenChanges = useRef(store.changeCount);
+  const seenChanges = useRef(store.localChangeCount);
   useEffect(() => {
-    const now = store.hasChanges;
+    // Only changes made here count: another person's live edits are saved by them (no save, no prompt here).
+    const now = store.hasLocalChanges;
     // Every real edit is reported (so the editor can wait for a pause in the typing), not only the first one.
-    const edited = store.changeCount !== seenChanges.current;
-    seenChanges.current = store.changeCount;
+    const edited = store.localChangeCount !== seenChanges.current;
+    seenChanges.current = store.localChangeCount;
     if (now === wasDirty.current && !(now && edited)) return;
     wasDirty.current = now;
     host?.onDirtyChange(now);
@@ -1025,6 +1083,7 @@ export function BigSheetView({
       if (saved && store.hasChanges) autosaveRef.current();
     }
   }, [entry, host, library, store, toast]);
+  saveRef.current = () => save(true);
 
   // Autosave: a while after the last real edit the changes are saved (only when something was edited).
   // Each save uploads the changed chunks and asks the signer, hence the longer wait than for small sheets.
@@ -1357,6 +1416,16 @@ export function BigSheetView({
         <span className="big-sheet-note">
           {calculating ?? (store.tabs[tab].layout.filter && !selectedCell?.comment ? `Filter on column ${columnName(store.tabs[tab].layout.filter.col)} ${store.tabs[tab].layout.filter.summary} · ${store.tabs[tab].layout.filter.hidden.length.toLocaleString()} rows hidden` : selectedCell?.comment ? `💬 ${selectedCell.comment}` : totals || `${rows.toLocaleString()} rows${store.inMemory ? "" : " · large sheet mode"}${canEdit ? "" : " · read-only"}`)}
         </span>
+        {collab.peers.length > 0 && (
+          <span className="big-sheet-peers" title={collab.peers.map((peer) => peerName(peer.pubkey)).join(", ") + " here now"}>
+            {collab.peers.slice(0, 4).map((peer) => (
+              <span key={peer.clientId} className="big-sheet-peer" style={{ background: colorFromString(peer.pubkey ?? peer.sessionPubkey).fg }}>
+                {peerName(peer.pubkey).slice(0, 1).toUpperCase()}
+              </span>
+            ))}
+            {collab.peers.length > 4 && <span className="big-sheet-peer is-more">+{collab.peers.length - 4}</span>}
+          </span>
+        )}
         <button type="button" className="big-sheet-calc" disabled={!!calculating} onClick={() => void downloadXlsx()} title="Download every tab as an .xlsx file">
           Download .xlsx
         </button>

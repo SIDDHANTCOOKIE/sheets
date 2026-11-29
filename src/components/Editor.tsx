@@ -44,6 +44,13 @@ import type { LibraryEntry, SaveState, SheetDocument } from "../lib/types";
 
 type RemoteUpdate = { doc: SheetDocument; event: Event };
 
+/** Development only: a trace of live-collaboration decisions, readable as window.__collabTrace. */
+function collabTrace(...items: unknown[]) {
+  if (!import.meta.env.DEV) return;
+  const log = ((window as unknown as { __collabTrace?: unknown[] }).__collabTrace ??= []);
+  log.push([new Date().toISOString().slice(11, 19), ...items]);
+}
+
 /** Do two documents hold the same sheets (ignoring when they were saved)? */
 function sameContent(a: SheetDocument, b: SheetDocument): boolean {
   return JSON.stringify(a.sheets) === JSON.stringify(b.sheets);
@@ -213,7 +220,7 @@ export function Editor() {
     updateSaveState("saving");
     // What the save is about to write; an edit made while it runs is not part of it.
     const store = storeRef.current;
-    const stamp = store?.changeCount;
+    const stamp = store?.localChangeCount;
     const titleStamp = titleSeqRef.current;
     let docToSave: SheetDocument = currentDoc;
     try {
@@ -223,7 +230,7 @@ export function Editor() {
       lastEventAtRef.current = event.created_at * 1000;
       lastEventIdRef.current = event.id;
       const editedMeanwhile =
-        (store && stamp !== undefined ? !store.markSaved(stamp) : false) || titleSeqRef.current !== titleStamp;
+        (store && stamp !== undefined ? !store.markSaved(stamp, true) : false) || titleSeqRef.current !== titleStamp;
       setLastSavedAt(Date.now());
       if (editedMeanwhile) {
         // Typing went on during the upload: those edits are still unsaved, so the next save is scheduled.
@@ -298,11 +305,26 @@ export function Editor() {
         storeRef.current = store;
       },
       onDirtyChange: handleGridDirty,
-      save: () => saveNowRef.current(),
+      save: () => {
+        // A structural change asks for a save before its effect has reported it: make sure it is written.
+        if (storeRef.current?.hasLocalChanges) {
+          dirtyRef.current = true;
+          setDirty(true);
+        }
+        return saveNowRef.current();
+      },
       saving: saveState === "saving",
+      reloadLatest: () => reloadLatestRef.current(),
+      onPeers: (count: number) => {
+        peersHereRef.current = count;
+      },
     }),
     [handleGridDirty, saveState],
   );
+
+  /** Live collaboration: how many other people are in the sheet now. While there are any, their saves hold nothing new. */
+  const peersHereRef = useRef(0);
+  const reloadLatestRef = useRef<() => void>(() => {});
 
   const applyRemote = useCallback(
     (remoteDoc: SheetDocument, event: Event) => {
@@ -424,6 +446,16 @@ export function Editor() {
     if (!currentEntry) return;
     return library.subscribeToEntry(currentEntry, (event) => {
       if (event.id === lastEventIdRef.current) return;
+      // In a live session everyone already has everyone's edits: a collaborator's save brings nothing new.
+      // (Rows, columns and tab changes reload through the session.)
+      collabTrace("root event", event.id, peersHereRef.current, dirtyRef.current);
+      if (peersHereRef.current > 0) {
+        if (!lastEventAtRef.current || event.created_at * 1000 > lastEventAtRef.current) {
+          lastEventAtRef.current = event.created_at * 1000;
+          lastEventIdRef.current = event.id;
+        }
+        return;
+      }
       if (saveInFlightRef.current || applyingRemoteRef.current) return;
       if (lastEventAtRef.current && event.created_at * 1000 <= lastEventAtRef.current) return;
       const targetEntry = entryRef.current;
@@ -452,6 +484,20 @@ export function Editor() {
         });
     });
   }, [applyRemote, buildCurrentWorkbook, entryKey, library.fetchRemoteDocument, library.subscribeToEntry]);
+
+  reloadLatestRef.current = () => {
+    const target = entryRef.current;
+    if (!target) return;
+    collabTrace("reload asked");
+    void library
+      .fetchRemoteDocument(target)
+      .then((result) => {
+        collabTrace("reload fetched", result?.event.id, result?.doc.sheets.length, lastEventIdRef.current);
+        // Always applied: the save may already have been seen (and skipped as "nothing new") before this request.
+        if (result) applyRemote(result.doc, result.event);
+      })
+      .catch(() => {});
+  };
 
   useEffect(() => {
     const onBeforeUnload = (event: BeforeUnloadEvent) => {

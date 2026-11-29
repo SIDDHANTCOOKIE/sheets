@@ -24,11 +24,14 @@
     "events": "3.3.0",
     "exceljs": "4.4.0",
     "fflate": "0.8.2",
+    "lib0": "0.2.117",
     "lucide-react": "^1.66.0",
     "nostr-tools": "^2.25.4",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
-    "react-router-dom": "^7.18.5"
+    "react-router-dom": "^7.18.5",
+    "y-protocols": "1.0.7",
+    "yjs": "13.6.33"
   },
   "devDependencies": {
     "@types/node": "^24.10.1",

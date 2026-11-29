@@ -126,6 +126,16 @@ export class BigSheetStore {
   private listeners = new Set<() => void>();
   /** Called each time a chunk finishes loading (the formula index learns its formulas here). */
   onChunkLoaded?: (tab: number, chunk: number) => void;
+  /** Live collaboration: cells changed here by the user (typing, paste, undo, redo); not formula results, not remote changes. */
+  onLocalCells?: (changes: { tab: number; row: number; col: number; cell: WorkbookCell | undefined }[]) => void;
+  /** Live collaboration: the look of a tab (sizes, merges, borders...) changed here. */
+  onLocalLayout?: (tab: number, layout: TabLayout) => void;
+  /** Live collaboration: rows, columns or tabs changed here; other people pick it up from the next save. */
+  onLocalStructure?: () => void;
+  /** True while changes that came from another person are written (they are not sent back out). */
+  private applyingRemote = false;
+  private remoteChanges = 0;
+  private localDirty = false;
   /** Ids for rows and columns this device adds. */
   private readonly idTag = newDeviceTag();
   private idCounter = 0;
@@ -558,6 +568,18 @@ export class BigSheetStore {
   private touch(key: string): void {
     this.dirty.add(key);
     this.dirtyAt.set(key, ++this.changes);
+    if (this.applyingRemote) this.remoteChanges++;
+    else this.localDirty = true;
+  }
+
+  /** Changes made here (not ones another person made during live collaboration): those are what this person must save. */
+  get localChangeCount(): number {
+    return this.changes - this.remoteChanges;
+  }
+
+  /** Are there unsaved changes made here? Another person's live changes alone are saved by them. */
+  get hasLocalChanges(): boolean {
+    return this.localDirty || this.metaDirty;
   }
 
   /** Parses what the user typed: a number when it reads as one, else text; empty clears the value. */
@@ -626,7 +648,58 @@ export class BigSheetStore {
         this.undoStack.push(changes);
         if (this.undoStack.length > UNDO_STEPS) this.undoStack.shift();
         this.redoStack = [];
+        this.announceCells(changes, "after");
       }
+    }
+  }
+
+  private announceCells(changes: Change[], side: "before" | "after"): void {
+    if (this.applyingRemote || !this.onLocalCells || changes.length === 0) return;
+    this.onLocalCells(changes.map((change) => ({ tab: change.tab, row: change.row, col: change.col, cell: change[side] })));
+  }
+
+  /** The index of the tab with this id, or -1. */
+  tabIndexById(id: string): number {
+    return this.tabRoots.findIndex((tab) => tab.id === id);
+  }
+
+  /**
+   * Writes cells another person changed (live collaboration). Not an undo step and not sent back out; the chunks
+   * are marked as changed, so this person's next save keeps them. Returns the cells that changed.
+   */
+  async applyRemoteCells(
+    changes: { tab: number; row: number; col: number; cell: WorkbookCell | undefined | (() => WorkbookCell | undefined) }[],
+  ): Promise<CellAddress[]> {
+    const done: CellAddress[] = [];
+    for (const change of changes) {
+      if (change.tab < 0 || change.tab >= this.tabs.length || change.row < 0 || change.col < 0) continue;
+      await this.load(change.tab, this.chunkFor(change.tab, change.row));
+      // A function is read only now, after the download: the value may have changed while it ran.
+      const cell = typeof change.cell === "function" ? change.cell() : change.cell;
+      const before = this.rawCell(change.tab, change.row, change.col);
+      if (JSON.stringify(before ?? null) === JSON.stringify(cell ?? null)) continue;
+      this.applyingRemote = true;
+      try {
+        this.apply([{ tab: change.tab, row: change.row, col: change.col, before, after: cell }], "after");
+      } finally {
+        this.applyingRemote = false;
+      }
+      done.push({ tab: change.tab, row: change.row, col: change.col });
+    }
+    return done;
+  }
+
+  /** Writes a tab look another person changed (live collaboration). */
+  async applyRemoteLayout(tab: number, layout: TabLayout): Promise<void> {
+    if (tab < 0 || tab >= this.tabs.length) return;
+    const patch: Partial<TabLayout> = {};
+    // Zoom is how each person looks at the sheet, not part of what is shared live.
+    for (const key of LAYOUT_KEYS) if (key !== "zoom") (patch as Record<string, unknown>)[key] = layout[key];
+    this.applyingRemote = true;
+    try {
+      await this.setLayout(tab, patch);
+    } finally {
+      this.applyingRemote = false;
     }
   }
 
@@ -649,10 +722,12 @@ export class BigSheetStore {
       this.redoStack = [];
       this.structuralUndo = true;
       this.emit();
+      if (!this.applyingRemote) this.onLocalStructure?.();
       return [];
     }
     this.apply(step, "before");
     this.redoStack.push(step);
+    this.announceCells(step, "before");
     return step.map(({ tab, row, col }) => ({ tab, row, col }));
   }
 
@@ -661,6 +736,7 @@ export class BigSheetStore {
     if (!step) return [];
     this.apply(step, "after");
     this.undoStack.push(step);
+    this.announceCells(step, "after");
     return step.map(({ tab, row, col }) => ({ tab, row, col }));
   }
 
@@ -700,6 +776,7 @@ export class BigSheetStore {
     }
     this.touch(this.key(tab, 0));
     this.emit();
+    if (!this.applyingRemote) this.onLocalLayout?.(tab, structuredClone(info.layout));
   }
 
   // --- undo for structural changes --------------------------------------------------------
@@ -756,6 +833,7 @@ export class BigSheetStore {
   private beginUndoableChange(): () => void {
     const snap = this.takeSnapshot();
     return () => {
+      if (!this.applyingRemote) queueMicrotask(() => this.onLocalStructure?.());
       this.undoStack.push({ restore: () => this.restoreSnapshot(snap) });
       this.redoStack = [];
       // Older steps are only valid together with the structural steps above them: dropping the oldest drops what is below it.
@@ -1272,9 +1350,12 @@ export class BigSheetStore {
    * `stamp` is `changeCount` from when the save began: when something was edited since, the save did not
    * include it, so nothing is marked saved (returns false) and the next save writes it.
    */
-  markSaved(stamp?: number): boolean {
-    if (stamp !== undefined && stamp !== this.changes) return false;
+  markSaved(stamp?: number, local = false): boolean {
+    // `local`: the stamp is a localChangeCount (a sheet saved whole, where another person's live edits made during the
+    // save do not keep this person's copy unsaved).
+    if (stamp !== undefined && stamp !== (local ? this.localChangeCount : this.changes)) return false;
     this.metaDirty = false;
+    this.localDirty = false;
     this.forceTabs.clear();
     this.dirty.clear();
     this.dirtyAt.clear();

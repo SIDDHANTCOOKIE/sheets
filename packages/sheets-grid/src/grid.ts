@@ -56,6 +56,16 @@ export interface GridCell {
 }
 
 /** What the grid reads. `cell` returns undefined while the cell's data is still loading. */
+/** Another person's selection in live collaboration. */
+export interface GridPeer {
+  r1: number;
+  c1: number;
+  r2: number;
+  c2: number;
+  color: string;
+  label: string;
+}
+
 export interface GridData {
   rowCount: number;
   colCount: number;
@@ -131,6 +141,8 @@ export interface GridOptions {
   onReferenceDrag?(from: Cell, to: Cell): void;
   /** The pictures floating over the sheet. */
   images?(): readonly GridImage[];
+  /** Other people's selections (live collaboration), drawn as coloured outlines with a name tag. Call schedule() when they change. */
+  peers?(): readonly GridPeer[];
   /** A picture was moved or resized (the new place), or deleted with Delete/Backspace (null). */
   onImageChange?(id: string, change: Omit<GridImage, "id" | "src"> | null): void;
   /** Ctrl+wheel or Ctrl +/-/0 changed the zoom (1 = 100%). */
@@ -516,6 +528,7 @@ export class Grid {
         ctx.rect(cb.start, rb.start, cb.stop - cb.start, rb.stop - rb.start);
         ctx.clip();
         this.drawBlock(rb, cb, fonts);
+        this.drawPeers(rb, cb);
         this.drawSelection(rb, cb);
         ctx.restore();
       }
@@ -856,6 +869,39 @@ export class Grid {
     ctx.translate(left + w / 2, top + h / 2);
     ctx.rotate(angle);
     ctx.fillText(text, 0, 0);
+  }
+
+  private drawPeers(rb: Band, cb: Band): void {
+    const peers = this.options.peers?.() ?? [];
+    if (peers.length === 0) return;
+    const { ctx } = this;
+    for (const peer of peers) {
+      const ra = Math.max(peer.r1, rb.first);
+      const rz = Math.min(peer.r2, rb.end - 1);
+      const ca = Math.max(peer.c1, cb.first);
+      const cz = Math.min(peer.c2, cb.end - 1);
+      if (ra > rz || ca > cz) continue;
+      const top = rb.pos[ra - rb.first];
+      const left = cb.pos[ca - cb.first];
+      const width = cb.pos[cz - cb.first] + this.cols.size(cz) - left;
+      const height = rb.pos[rz - rb.first] + this.rows.size(rz) - top;
+      ctx.strokeStyle = peer.color;
+      ctx.lineWidth = 2;
+      ctx.strokeRect(left + 1, top + 1, width - 2, height - 2);
+      // The name sits just above the top-right corner of the range (only where the range really starts).
+      if (peer.label && ra === peer.r1 && cz === peer.c2) {
+        ctx.font = `600 11px ${this.theme.font}`;
+        const text = peer.label.length > 18 ? `${peer.label.slice(0, 17)}…` : peer.label;
+        const w = ctx.measureText(text).width + 8;
+        const x = left + width - w;
+        const y = Math.max(rb.start, top - 16);
+        ctx.fillStyle = peer.color;
+        ctx.fillRect(x, y, w, 16);
+        ctx.fillStyle = "#fff";
+        ctx.textBaseline = "middle";
+        ctx.fillText(text, x + 4, y + 8);
+      }
+    }
   }
 
   private drawSelection(rb: Band, cb: Band): void {
