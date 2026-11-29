@@ -3473,6 +3473,14 @@ pre {
 .big-sheet-goto { width: 100px; height: 22px; margin-right: 8px; padding: 0 8px; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: inherit; font-size: 12px; }
 .big-sheet-note { margin-right: 8px; color: var(--muted); font-size: 12px; white-space: nowrap; }
 .big-sheet-bar .btn { margin-right: 8px; height: 24px; }
+/* Narrow screens: the cell box and formula take the first line; calc / go-to / count / download / save wrap onto the next one instead of running off the screen. */
+@media (max-width: 720px) {
+  .big-sheet-bar { flex-wrap: wrap; height: auto; row-gap: 4px; padding-bottom: 4px; }
+  .big-sheet-ref, .big-sheet-fx { height: 30px; }
+  .big-sheet-formula { flex: 1 1 calc(100% - 150px); line-height: 30px; }
+  .big-sheet-bar > .big-sheet-calc, .big-sheet-bar > .big-sheet-goto, .big-sheet-bar > .big-sheet-note, .big-sheet-bar > .btn { margin-left: 8px; margin-right: 0; }
+  .big-sheet-bar > :nth-child(3) + * { margin-left: 8px; }
+}
 .big-sheet-scroll { flex: 1; min-height: 0; min-width: 0; overflow: auto; position: relative; background: #fff; color: #000; color-scheme: light; }
 .big-sheet-canvas { overflow: hidden; }
 .big-sheet-host { position: absolute; inset: 0; }
@@ -3498,7 +3506,11 @@ pre {
 .big-sheet-tab { padding: 4px 12px; border: 0; border-radius: 6px; background: transparent; color: var(--muted); font-size: 12px; cursor: pointer; }
 .big-sheet-tab.is-active { background: var(--line); color: inherit; font-weight: 600; }
 
-.big-toolbar { flex: none; display: flex; align-items: center; gap: 2px; padding: 4px 8px; border-bottom: 1px solid var(--line); overflow-x: auto; scrollbar-width: thin; }
+.big-toolbar { flex: none; position: relative; display: flex; align-items: center; gap: 8px; padding: 4px 8px; border-bottom: 1px solid var(--line); overflow: visible; }
+.big-tool-group { display: flex; align-items: center; gap: 2px; flex: none; }
+.big-tool-group + .big-tool-group { padding-left: 8px; border-left: 1px solid var(--line); }
+.big-tool-more { position: relative; margin-left: auto; flex: none; }
+.big-tool-popover { position: absolute; top: calc(100% + 6px); right: 0; z-index: 60; display: flex; flex-wrap: wrap; gap: 8px; width: max-content; max-width: min(92vw, 420px); padding: 8px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface, #fff); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25); }
 .big-tool { position: relative; display: inline-flex; align-items: center; justify-content: center; min-width: 28px; height: 28px; padding: 0 4px; border: 0; border-radius: 6px; background: transparent; color: inherit; cursor: pointer; flex: none; }
 .big-tool:hover:not(:disabled) { background: var(--line); }
 .big-tool.is-active { background: var(--line); color: var(--accent, #ff5a36); }
@@ -3513,7 +3525,9 @@ pre {
 .sheet-card-stats { display: inline-flex; gap: 6px; align-items: center; }
 .sheet-card-stats > span + span::before { content: "·"; margin-right: 6px; opacity: 0.6; }
 .big-tool.is-select { gap: 2px; }
-.big-tool.is-select .big-tool-select { width: 118px; border: 0; padding: 0 2px; cursor: pointer; }
+.big-tool.is-select .big-tool-select { position: absolute; inset: 0; width: 100%; height: 100%; padding: 0; border: 0; opacity: 0; cursor: pointer; }
+.big-tool.is-select.is-zoom, .big-tool.is-select[data-compact="line"] { min-width: 0; padding: 0; }
+.big-tool.is-select.is-zoom .big-tool-select, .big-tool.is-select[data-compact="line"] .big-tool-select { position: static; opacity: 1; width: 58px; height: 28px; padding: 0 2px; border: 0; color: inherit; }
 
 .big-menu-backdrop { position: fixed; inset: 0; z-index: 30; }
 .big-menu { position: fixed; z-index: 31; min-width: 200px; padding: 4px; border-radius: 8px; background: var(--surface, #fff); color: var(--ink, #16181a); border: 1px solid rgba(128, 128, 128, 0.35); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25); display: flex; flex-direction: column; }
