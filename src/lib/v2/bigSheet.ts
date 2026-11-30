@@ -1225,6 +1225,7 @@ export class BigSheetStore {
   async save(options: UploadOptions): Promise<SheetRootV2> {
     if (this.dirty.size === 0 && !this.metaDirty) return this.root;
     const stamp = this.changes;
+    const localStamp = this.localChangeCount;
     const metaStamp = this.metaAt;
     const keys = [...this.dirty];
     const sentAt = new Map(keys.map((key) => [key, this.dirtyAt.get(key)] as const));
@@ -1326,6 +1327,8 @@ export class BigSheetStore {
         this.metaDirty = false;
         this.forceTabs.clear();
       }
+      // Only another person's live edits arrived during the upload: nothing of this person's is left unsaved.
+      if (this.localChangeCount === localStamp) this.localDirty = false;
       this.emit();
     }
     return root;

@@ -485,6 +485,18 @@ export function Editor() {
     });
   }, [applyRemote, buildCurrentWorkbook, entryKey, library.fetchRemoteDocument, library.subscribeToEntry]);
 
+  /** A large sheet someone else changed the rows, columns or tabs of: open its newest saved version. */
+  const reloadBigRoot = useCallback(() => {
+    const target = entryRef.current;
+    if (!target) return;
+    library.loadDocument(target).catch((err) => {
+      if (err instanceof SheetTooLargeToOpenError && err.root) {
+        setBigRoot(err.root);
+        toast("Loaded the latest version.", "info");
+      }
+    });
+  }, [library.loadDocument, toast]);
+
   reloadLatestRef.current = () => {
     const target = entryRef.current;
     if (!target) return;
@@ -892,7 +904,7 @@ export function Editor() {
       )}
 
       {error && bigRoot && entry ? (
-        <BigSheetView entry={entry} root={bigRoot} onStatus={setBigStatus} />
+        <BigSheetView entry={entry} root={bigRoot} onStatus={setBigStatus} onReloadLatest={reloadBigRoot} />
       ) : error && tooLarge ? (
         <div className="editor-error editor-error-inline">
           <AlertTriangle size={24} />

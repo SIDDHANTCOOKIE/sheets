@@ -160,10 +160,13 @@ export function BigSheetView({
   document,
   host,
   onStatus,
+  onReloadLatest,
 }: {
   entry: LibraryEntry;
   root?: SheetRootV2;
   document?: WorkbookDocument;
+  /** Live collaboration, large sheets: someone changed rows, columns or tabs and saved; open the newest version. */
+  onReloadLatest?: () => void;
   /** A big sheet reports what it is doing (downloading rows, saving, waiting to be saved) so the page can show it. */
   onStatus?: (status: BigStatus) => void;
   /** The editor around a small sheet: it owns saving, so the grid reports to it (and asks it to save). */
@@ -332,7 +335,9 @@ export function BigSheetView({
     },
     onReloadNeeded: () => {
       if (host?.reloadLatest) host.reloadLatest();
-      else toast("Someone changed rows, columns or tabs. Reopen the sheet to see it.", "info");
+      // A large sheet is reopened only when nothing of this person's is unsaved (that would be lost).
+      else if (onReloadLatest && !store.hasLocalChanges) onReloadLatest();
+      else toast("Someone changed rows, columns or tabs. Save, then reopen the sheet to see it.", "info");
     },
     onLocalStructure: () => {
       // Saved first, so the others reload a version that has it.
@@ -1080,7 +1085,7 @@ export function BigSheetView({
       savingRef.current = false;
       setSaving(false);
       // Typing went on during the upload: those edits were not part of it, so they get their own save.
-      if (saved && store.hasChanges) autosaveRef.current();
+      if (saved && store.hasLocalChanges) autosaveRef.current();
     }
   }, [entry, host, library, store, toast]);
   saveRef.current = () => save(true);
@@ -1097,7 +1102,7 @@ export function BigSheetView({
   };
   // What the sheet is doing right now, for the status chip: saving first, then downloading rows, then waiting to be saved.
   const lastStatus = useRef<BigStatus | null>(null);
-  const status: BigStatus = saving ? "saving" : store.loadingCount > 0 ? "loading" : store.hasChanges ? "unsaved" : "saved";
+  const status: BigStatus = saving ? "saving" : store.loadingCount > 0 ? "loading" : store.hasLocalChanges ? "unsaved" : "saved";
   useEffect(() => {
     if (status === lastStatus.current) return;
     const report = () => {
@@ -1111,11 +1116,12 @@ export function BigSheetView({
     }
     report();
   }, [status, onStatus]);
-  const autosaveSeen = useRef(store.changeCount);
+  // Only this person's edits start an autosave: another person's live edits are saved by them.
+  const autosaveSeen = useRef(store.localChangeCount);
   useEffect(() => {
-    if (store.changeCount === autosaveSeen.current) return;
-    autosaveSeen.current = store.changeCount;
-    if (store.hasChanges) autosaveRef.current();
+    if (store.localChangeCount === autosaveSeen.current) return;
+    autosaveSeen.current = store.localChangeCount;
+    if (store.hasLocalChanges) autosaveRef.current();
   }, [version, store]);
   useEffect(
     () => () => {

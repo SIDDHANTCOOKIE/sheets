@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from "react";
 import { nip19, type Event } from "nostr-tools";
+import { dataLayer } from "@formstr/local-relay";
 import type { Sheet } from "../lib/legacy/fortuneFormat";
 import {
   CLIENT_TAG,
@@ -647,6 +648,32 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       setLoading(false);
     }
   }, [hydrateUpdatedAt, pubkey, relays, replaceEntries, signer]);
+
+
+  // A sheet shared with this person while the app is open shows up in "Shared with me" without a reload.
+  const refreshRef = useRef(refresh);
+  refreshRef.current = refresh;
+  useEffect(() => {
+    if (!pubkey) return;
+    const since = Math.floor(Date.now() / 1000) - 5;
+    let timer: number | undefined;
+    const handle = dataLayer.observe(
+      [{ kinds: [KIND_SHEET_GRANT], "#p": [pubkey], since }],
+      {
+        onEvent: (event) => {
+          if ((event as Event).created_at < since) return;
+          // Several grants can arrive together: refresh once.
+          window.clearTimeout(timer);
+          timer = window.setTimeout(() => void refreshRef.current(), 800);
+        },
+      },
+      { relays },
+    );
+    return () => {
+      window.clearTimeout(timer);
+      handle.unobserve();
+    };
+  }, [pubkey, relays]);
 
   useEffect(() => {
     if (!pubkey || !signer) {
