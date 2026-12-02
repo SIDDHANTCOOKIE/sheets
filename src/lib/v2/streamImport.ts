@@ -31,7 +31,7 @@ import {
 } from "./blossom";
 import { MAX_CHUNK_BYTES } from "./chunks";
 import type { UploadProgress, UploadTabProgress } from "./progress";
-import { SheetTooLargeError, type SheetRootV2 } from "./root";
+import { NoStorageServerError, type SheetRootV2 } from "./root";
 
 /** xlsx files above this size use the streaming import; smaller ones keep the full-fidelity in-memory importer. */
 export const STREAM_IMPORT_MIN_BYTES = 8 * 1024 * 1024;
@@ -41,6 +41,8 @@ export interface StreamImportOptions {
   servers: string[];
   replicas?: number;
   signer?: FileSigner;
+  /** The user's own signer, used once if the servers refuse `signer` (the new sheet's edit key). */
+  fallbackSigner?: FileSigner;
   env?: BlossomEnv;
   onProgress?: (progress: UploadProgress) => void;
   signal?: AbortSignal;
@@ -59,8 +61,9 @@ const mb = (bytes: number) => `${(bytes / 1024 / 1024).toFixed(bytes < 10 * 1024
 
 export async function importXlsxToBlossom(file: Blob, options: StreamImportOptions): Promise<StreamImportResult> {
   const servers = sanitizeServers(options.servers);
-  if (!options.signer || servers.length === 0) throw new SheetTooLargeError(file.size);
+  if (!options.signer || servers.length === 0) throw new NoStorageServerError();
   const signer = options.signer;
+  const fallbackSigner = options.fallbackSigner;
   const replicas = Math.max(1, options.replicas ?? MAX_REPLICAS);
 
   const progress: UploadProgress = {
@@ -139,6 +142,7 @@ export async function importXlsxToBlossom(file: Blob, options: StreamImportOptio
       uploadStaged(list, {
         servers,
         signer,
+        fallbackSigner,
         replicas,
         ...options.env,
         onProgress: (event) => {

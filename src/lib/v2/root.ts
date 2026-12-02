@@ -110,9 +110,23 @@ export class SheetTooLargeError extends Error {
 }
 
 export class BlobUnavailableError extends Error {
-  constructor(message: string) {
+  /** HTTP statuses the servers answered with (401/403 mean the signing key was refused). */
+  readonly statuses: number[];
+  constructor(message: string, statuses: number[] = []) {
     super(message);
     this.name = "BlobUnavailableError";
+    this.statuses = statuses;
+  }
+}
+
+/** Every sheet is stored on Blossom servers, so saving needs at least one server to upload to. */
+export class NoStorageServerError extends Error {
+  constructor() {
+    super(
+      "This sheet needs a storage server to save. Add one under Storage servers (sign in first). " +
+        "Your edits stay on this device until then.",
+    );
+    this.name = "NoStorageServerError";
   }
 }
 

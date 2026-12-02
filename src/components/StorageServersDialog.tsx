@@ -6,9 +6,9 @@ import { useToast } from "../providers/ToastProvider";
 import { sanitizeServers } from "../lib/v2/blossom";
 
 /**
- * Where large sheets are stored. The list is the user's Blossom server list (a Nostr
+ * Where sheets are stored. The list is the user's Blossom server list (a Nostr
  * kind 10063 event), shared with other Nostr apps such as Formstr Drive. Which servers
- * are ticked is kept on this device. Every ticked server gets every upload (replication).
+ * are ticked is kept on this device and on the account (NIP-78). Every ticked server gets every upload (replication).
  */
 export function StorageServersDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   const library = useLibrary();
@@ -91,7 +91,7 @@ export function StorageServersDialog({ open, onClose }: { open: boolean; onClose
       open={open}
       onClose={saving ? () => {} : onClose}
       title="Storage servers"
-      subtitle="Large spreadsheets are encrypted and stored on Blossom servers you choose."
+      subtitle="Spreadsheets are encrypted and stored on Blossom servers you choose."
       size="md"
       footer={
         <div className="dialog-footer-row">
@@ -116,7 +116,7 @@ export function StorageServersDialog({ open, onClose }: { open: boolean; onClose
               <Loader2 size={14} className="spin" /> Looking up your server list…
             </div>
           ) : servers.length === 0 ? (
-            <div className="server-empty">No servers yet. Add one below to save large sheets.</div>
+            <div className="server-empty">No servers yet. Add one below to save sheets.</div>
           ) : (
             <ul className="server-list">
               {servers.map((url) => (
@@ -139,7 +139,7 @@ export function StorageServersDialog({ open, onClose }: { open: boolean; onClose
             </ul>
           )}
           {servers.length > 0 && ticked.length === 0 && (
-            <div className="form-error">Tick at least one server, or sheets too big for a Nostr event can't be saved.</div>
+            <div className="form-error">Tick at least one server, or sheets can't be saved.</div>
           )}
         </div>
 
@@ -177,8 +177,8 @@ export function StorageServersDialog({ open, onClose }: { open: boolean; onClose
 
         <p className="server-note">
           The list is saved to your Nostr profile and shared with other apps that use Blossom; changing it asks your
-          signer to approve one event. Unticked servers are still used to open sheets, just not to upload to. The ticks
-          stay on this device.
+          signer to approve one event. Unticked servers are still used to open sheets, just not to upload to. Which
+          servers are ticked is saved to your account too, so a new device keeps your choice.
         </p>
 
         {error && <div className="form-error">{error}</div>}

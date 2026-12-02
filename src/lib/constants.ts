@@ -8,6 +8,9 @@ export const KIND_SHEET_META = 33462;
 export const KIND_SHEET_INDEX = KIND_SHEET_META;
 /** BUD-03: a user's list of Blossom servers, as `server` tags. */
 export const KIND_BLOSSOM_SERVERS = 10063;
+/** NIP-78 app data: which of the user's Blossom servers this app uploads to (follows the account across devices). */
+export const KIND_APP_DATA = 30078;
+export const UPLOAD_PREFS_D = "formstr-sheets:upload-prefs";
 
 export const DEFAULT_RELAYS = [
   "wss://relay.formstr.app",
@@ -18,10 +21,14 @@ export const DEFAULT_RELAYS = [
 ];
 
 /**
- * Automatic saving is off for now: every save of a big sheet can ask the signer for approval, so
- * saves happen only when the user presses Save (or Ctrl+S). Flip to true to restore autosave.
+ * Automatic saving of sheets opened in the editor: a save runs a moment after the last edit, only when
+ * something was actually edited. (Sheets too big to open there, which go through the storage servers and the
+ * signer, still save only when the user presses Save.) Ctrl+S saves at once. Set to false to turn it off.
  */
-export const AUTOSAVE_ENABLED = false;
+export const AUTOSAVE_ENABLED = true;
+
+/** How long after the last edit a sheet saves itself (every sheet, small or big). Ctrl+S saves at once. */
+export const AUTOSAVE_DELAY_MS = 30_000;
 
 /**
  * Editing of sheets too big for the main editor (BigSheetView). Off = big sheets open read-only

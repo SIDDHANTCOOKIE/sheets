@@ -1,6 +1,6 @@
 import { dataLayer, type ObserveHandle } from "@formstr/local-relay";
 import type { Event, Filter } from "nostr-tools";
-import { KIND_BLOSSOM_SERVERS, KIND_SHEET } from "./constants";
+import { KIND_APP_DATA, KIND_BLOSSOM_SERVERS, KIND_SHEET, UPLOAD_PREFS_D } from "./constants";
 import { mergeRelays } from "./utils";
 
 export type { Event, Filter } from "nostr-tools";
@@ -112,18 +112,72 @@ export async function publishEvent(
   relays: string[],
   _timeoutMs = 10_000,
 ): Promise<{ accepted: number; relays: string[] }> {
-  const result = await dataLayer.publishEvent(event, {
-    relays: mergeRelays(relays),
-  });
-  const accepted = result.relayResults
-    .filter((relay) => relay.status === "accepted")
-    .map((relay) => relay.relay);
+  const send = async () => {
+    const result = await dataLayer.publishEvent(event, { relays: mergeRelays(relays) });
+    return result.relayResults.filter((relay) => relay.status === "accepted").map((relay) => relay.relay);
+  };
+  let accepted = await send();
+  // Relay connections that sat idle can fail the first try while they reconnect: try once more before giving up.
+  if (accepted.length === 0) {
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    accepted = await send();
+  }
 
   if (accepted.length === 0) {
     throw new Error("Couldn't reach any relay. Your work is saved on this device.");
   }
 
   return { accepted: accepted.length, relays: Array.from(new Set(accepted)) };
+}
+
+/** Asks one relay directly (not the local cache) for an event by id: found, definitely not there, or no answer. */
+export function relayHasEvent(url: string, id: string, timeoutMs = 5000): Promise<"found" | "missing" | "unknown"> {
+  return new Promise((resolve) => {
+    let done = false;
+    let socket: WebSocket | undefined;
+    const finish = (verdict: "found" | "missing" | "unknown") => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try {
+        socket?.close();
+      } catch {
+        // Already closed.
+      }
+      resolve(verdict);
+    };
+    const timer = setTimeout(() => finish("unknown"), timeoutMs);
+    try {
+      socket = new WebSocket(url);
+    } catch {
+      finish("unknown");
+      return;
+    }
+    socket.onopen = () => socket?.send(JSON.stringify(["REQ", "formstr-check", { ids: [id], limit: 1 }]));
+    socket.onmessage = (message) => {
+      try {
+        const data = JSON.parse(String(message.data)) as unknown[];
+        if (data[0] === "EVENT" && (data[2] as { id?: string } | undefined)?.id === id) finish("found");
+        else if (data[0] === "EOSE") finish("missing");
+        else if (data[0] === "CLOSED" || data[0] === "AUTH") finish("unknown"); // a relay that wants sign-in cannot be asked
+      } catch {
+        // Not a message we understand.
+      }
+    };
+    socket.onerror = () => finish("unknown");
+    socket.onclose = () => finish("unknown");
+  });
+}
+
+/**
+ * After a relay said it accepted an event: asks those relays directly whether they hold it.
+ * "missing" only when at least one relay answered that it does not have the event and none has it;
+ * relays that cannot be asked (offline, sign-in required) leave the answer "unknown", which is not a failure.
+ */
+export async function confirmStored(event: Event, acceptedRelays: string[]): Promise<"found" | "missing" | "unknown"> {
+  const verdicts = await Promise.all(acceptedRelays.slice(0, 3).map((url) => relayHasEvent(url, event.id)));
+  if (verdicts.includes("found")) return "found";
+  return verdicts.includes("missing") ? "missing" : "unknown";
 }
 
 export function subscribeSheet(
@@ -149,6 +203,23 @@ export async function fetchBlossomServers(relays: string[], pubkey: string): Pro
   );
   if (!event) return [];
   return event.tags.filter((tag) => tag[0] === "server" && !!tag[1]).map((tag) => tag[1]);
+}
+
+/** The servers the user unticked, as saved to their account (NIP-78). null when none was ever saved. */
+export async function fetchUploadPrefs(
+  relays: string[],
+  pubkey: string,
+): Promise<{ off: string[]; at: number } | null> {
+  const event = await fetchLatestEvent(
+    relays,
+    { kinds: [KIND_APP_DATA], authors: [pubkey], "#d": [UPLOAD_PREFS_D], limit: 1 },
+    4500,
+  );
+  if (!event) return null;
+  return {
+    off: event.tags.filter((tag) => tag[0] === "off" && !!tag[1]).map((tag) => tag[1]),
+    at: event.created_at,
+  };
 }
 
 export async function fetchUserRelays(

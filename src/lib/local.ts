@@ -123,12 +123,15 @@ export function setTheme(theme: "light" | "dark"): void {
 export interface UploadPrefs {
   /** Servers the user unticked: still used to read sheets, never uploaded to. */
   off: string[];
+  /** When the choice was made (unix seconds); the newer of the device copy and the account copy wins. 0 = never set. */
+  at?: number;
 }
 
 export function loadUploadPrefs(pubkey: string): UploadPrefs {
   const stored = read<Partial<UploadPrefs>>(`upload-prefs:${pubkey}`);
   return {
     off: Array.isArray(stored?.off) ? stored.off.filter((url) => typeof url === "string") : [],
+    at: typeof stored?.at === "number" ? stored.at : 0,
   };
 }
 

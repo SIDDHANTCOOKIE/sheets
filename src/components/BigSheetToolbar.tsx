@@ -1,7 +1,7 @@
 // Toolbar for large sheet mode, laid out like the main editor's (FortuneSheet) toolbar. Buttons
 // change the selected cells' style or number format; the ones that need the whole sheet in memory
 // (filters, conditional formats, freeze, ...) are shown disabled with the reason.
-import { useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
   AlignCenter,
   AlignLeft,
@@ -16,6 +16,7 @@ import {
   Grid2x2,
   Italic,
   Link,
+  MoreHorizontal,
   ListChecks,
   MessageSquare,
   PaintBucket,
@@ -94,7 +95,99 @@ function Button({
   );
 }
 
-const Divider = () => <span className="big-tool-divider" />;
+/** Spacing between groups, and the width taken by the "more" button, when working out what fits. */
+const GROUP_GAP = 8;
+const MORE_WIDTH = 36;
+
+/**
+ * Lays the toolbar groups out in one row. Groups that do not fit move, in order, into a "more" popover
+ * instead of making the bar scroll. Group widths are measured when a group is shown and remembered, so
+ * a group that is currently hidden can still be counted when the window grows.
+ */
+function OverflowBar({ groups }: { groups: ReactNode[] }) {
+  const bar = useRef<HTMLDivElement>(null);
+  const holder = useRef<HTMLDivElement>(null);
+  const widths = useRef<number[]>([]);
+  const [shown, setShown] = useState(groups.length);
+  const [open, setOpen] = useState(false);
+
+  useLayoutEffect(() => {
+    const element = bar.current;
+    if (!element) return;
+    const fit = () => {
+      element.querySelectorAll<HTMLElement>(":scope > [data-group]").forEach((node) => {
+        widths.current[Number(node.dataset.group)] = node.offsetWidth + GROUP_GAP;
+      });
+      const room = element.clientWidth - 16; // the bar's own padding
+      const known = widths.current;
+      const total = groups.reduce<number>((sum, _, index) => sum + (known[index] ?? 0), 0);
+      let count = groups.length;
+      if (total > room) {
+        let used = MORE_WIDTH;
+        count = 0;
+        while (count < groups.length && used + (known[count] ?? 0) <= room) used += known[count++] ?? 0;
+        count = Math.max(1, count);
+      }
+      setShown((previous) => (previous === count ? previous : count));
+    };
+    fit();
+    const observer = new ResizeObserver(fit);
+    observer.observe(element);
+    return () => observer.disconnect();
+  });
+
+  useEffect(() => {
+    if (!open) return;
+    const close = (event: MouseEvent) => {
+      if (!holder.current?.contains(event.target as Node)) setOpen(false);
+    };
+    const escape = (event: KeyboardEvent) => event.key === "Escape" && setOpen(false);
+    document.addEventListener("mousedown", close);
+    document.addEventListener("keydown", escape);
+    return () => {
+      document.removeEventListener("mousedown", close);
+      document.removeEventListener("keydown", escape);
+    };
+  }, [open]);
+
+  const hidden = groups.length - shown;
+  useEffect(() => {
+    if (hidden === 0) setOpen(false);
+  }, [hidden]);
+
+  return (
+    <div className="big-toolbar" role="toolbar" ref={bar}>
+      {groups.slice(0, shown).map((group, index) => (
+        <div className="big-tool-group" data-group={index} key={index}>
+          {group}
+        </div>
+      ))}
+      {hidden > 0 && (
+        <div className="big-tool-more" ref={holder}>
+          <button
+            type="button"
+            className={cx("big-tool", open && "is-active")}
+            title="More tools"
+            aria-expanded={open}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => setOpen((value) => !value)}
+          >
+            <MoreHorizontal size={16} />
+          </button>
+          {open && (
+            <div className="big-tool-popover">
+              {groups.slice(shown).map((group, index) => (
+                <div className="big-tool-group" key={shown + index}>
+                  {group}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
 
 export function BigSheetToolbar({
   style,
@@ -166,29 +259,32 @@ export function BigSheetToolbar({
   const [borderColor, setBorderColor] = useState("#000000");
   const [borderStyle, setBorderStyle] = useState("thin");
   const toggle = (key: "bold" | "italic" | "strike" | "underline") => onStyle({ [key]: !style[key] });
-  return (
-    <div className="big-toolbar" role="toolbar">
+  const groups: ReactNode[] = [
+    <>
       <Button title="Tag a person" disabled={off} onClick={onPerson}>
         <UserRound size={16} />
       </Button>
       <Button title="Add a tag pill" disabled={off} onClick={onTagPill}>
         <Tag size={16} />
       </Button>
-      <Divider />
+    </>,
+    <>
       <Button title="Undo (Ctrl+Z)" disabled={off || !canUndo} onClick={onUndo}>
         <Undo2 size={16} />
       </Button>
       <Button title="Redo (Ctrl+Y)" disabled={off || !canRedo} onClick={onRedo}>
         <Redo2 size={16} />
       </Button>
-      <Divider />
+    </>,
+    <>
       <Button title="Paint format" active={painting} disabled={off} onClick={onPaint}>
         <Paintbrush size={16} />
       </Button>
       <Button title="Clear format" disabled={off} onClick={onClear}>
         <Eraser size={16} />
       </Button>
-      <Divider />
+    </>,
+    <>
       <Button title="Format as currency" disabled={off} onClick={() => onFormat("$#,##0.00")}>
         <DollarSign size={16} />
       </Button>
@@ -213,7 +309,8 @@ export function BigSheetToolbar({
         ))}
         {style.numberFormat && !NUMBER_FORMATS.some((item) => item.format === style.numberFormat) && <option>Custom</option>}
       </select>
-      <Divider />
+    </>,
+    <>
       <select
         className="big-tool-select is-wide"
         title="Font"
@@ -225,7 +322,8 @@ export function BigSheetToolbar({
           <option key={font}>{font}</option>
         ))}
       </select>
-      <Divider />
+    </>,
+    <>
       <select
         className="big-tool-select"
         title="Font size"
@@ -239,7 +337,8 @@ export function BigSheetToolbar({
           </option>
         ))}
       </select>
-      <Divider />
+    </>,
+    <>
       <Button title="Bold (Ctrl+B)" active={!!style.bold} disabled={off} onClick={() => toggle("bold")}>
         <Bold size={16} />
       </Button>
@@ -252,7 +351,8 @@ export function BigSheetToolbar({
       <Button title="Underline (Ctrl+U)" active={!!style.underline} disabled={off} onClick={() => toggle("underline")}>
         <Underline size={16} />
       </Button>
-      <Divider />
+    </>,
+    <>
       <label className={cx("big-tool", off && "is-disabled")} title="Text color">
         <Baseline size={16} style={{ color: style.color }} />
         <input type="color" disabled={off} value={style.color ?? "#000000"} onChange={(event) => onStyle({ color: event.target.value })} />
@@ -266,7 +366,9 @@ export function BigSheetToolbar({
           onChange={(event) => onStyle({ background: event.target.value })}
         />
       </label>
-      <label className="big-tool is-select" title="Zoom (Ctrl + wheel)">
+    </>,
+    <>
+      <label className="big-tool is-select is-zoom" title="Zoom (Ctrl + wheel)">
         <select className="big-tool-select" value={String(zoom.value)} onChange={(event) => zoom.set(Number(event.target.value))}>
           {[0.5, 0.75, 0.9, 1, 1.25, 1.5, 2].map((z) => (
             <option key={z} value={String(z)}>
@@ -276,6 +378,8 @@ export function BigSheetToolbar({
           {![0.5, 0.75, 0.9, 1, 1.25, 1.5, 2].includes(zoom.value) && <option value={String(zoom.value)}>{Math.round(zoom.value * 100)}%</option>}
         </select>
       </label>
+    </>,
+    <>
       <label className={cx("big-tool is-select", off && "is-disabled")} title="Borders">
         <Grid2x2 size={16} />
         <select
@@ -297,7 +401,7 @@ export function BigSheetToolbar({
           <option value="none">No borders</option>
         </select>
       </label>
-      <label className={cx("big-tool is-select", off && "is-disabled")} title="Border line style">
+      <label className={cx("big-tool is-select", off && "is-disabled")} title="Border line style" data-compact="line">
         <select className="big-tool-select" disabled={off} value={borderStyle} onChange={(event) => setBorderStyle(event.target.value)}>
           <option value="thin">Thin</option>
           <option value="medium">Medium</option>
@@ -329,7 +433,8 @@ export function BigSheetToolbar({
           </option>
         </select>
       </label>
-      <Divider />
+    </>,
+    <>
       <Button title="Align left" active={style.align === "left"} disabled={off} onClick={() => onStyle({ align: "left" })}>
         <AlignLeft size={16} />
       </Button>
@@ -379,7 +484,8 @@ export function BigSheetToolbar({
           ))}
         </select>
       </label>
-      <Divider />
+    </>,
+    <>
       <label className="big-tool is-select" title="Freeze rows and columns">
         <Snowflake size={16} />
         <select
@@ -408,6 +514,8 @@ export function BigSheetToolbar({
       <Button title="Filter by the values of the active column" active={filtered} disabled={off} onClick={onFilter}>
         <Filter size={16} />
       </Button>
+    </>,
+    <>
       <Button title="Insert link" disabled={off} onClick={onLink}>
         <Link size={16} />
       </Button>
@@ -441,8 +549,9 @@ export function BigSheetToolbar({
       <Button title="Find (Ctrl+F)" onClick={onSearch}>
         <Search size={16} />
       </Button>
-    </div>
-  );
+    </>,
+  ];
+  return <OverflowBar groups={groups} />;
 }
 
 /** Changes the number of decimals of a format (adds a plain number format when there is none). */

@@ -18,6 +18,7 @@ import type { ColumnFilter } from "./bigFilter";
 import { ArrayAxis, RunAxis, dropSheetRefs, formulaFromIds, formulaToIds, hasIdRefs, tombstonesFor, type RefContext, type Tombstones } from "./idRefs";
 import { FRAME_TYPE_TAB_INDEX, ROOT_SCHEMA, ROOT_VERSION, resolveChunks, type ChunkEntry, type RootTab, type SheetRootV2 } from "./root";
 import { randomId } from "../utils";
+import { BlobJanitor, type BlobHold } from "./cleanup";
 
 /** A decoded chunk: cells are positional ("<row - chunk start>:<column index>"), rows are its row ids. */
 interface ChunkBody {
@@ -111,6 +112,11 @@ export class BigSheetStore {
   private cache = new Map<string, ChunkBody>();
   private loading = new Map<string, Promise<ChunkBody>>();
   private dirty = new Set<string>();
+  /** Counts every real change (a cell, the look, a tab, an insert or delete, an undo); loading chunks and scrolling do not count. */
+  private changes = 0;
+  /** When (as a `changes` count) each edited chunk was last changed, and when the tabs last were: a save clears what it wrote unless it changed again meanwhile. */
+  private dirtyAt = new Map<string, number>();
+  private metaAt = 0;
   /** Chunks a structural edit has loaded and is still working on: the cache must not evict them (they are not dirty yet). */
   private held = new Set<string>();
   private undoStack: UndoStep[] = [];
@@ -278,6 +284,32 @@ export class BigSheetStore {
         if (head && tab.chunks.length > 0) head.cells = this.fromStoredCells(index, head.cells ?? {});
       });
     }
+    this.janitor.seed(this.blobHolds());
+  }
+
+  // --- old files on the servers ----------------------------------------------------------------
+
+  private readonly janitor = new BlobJanitor();
+
+  /** Every stored file this sheet's chunk lists point at now (chunks, and the index files of long chunk lists). */
+  blobHolds(): BlobHold[] {
+    const servers = [...this.root.servers];
+    const holds = new Map<string, BlobHold>();
+    const add = (ref: { x: string }) => holds.set(ref.x, { x: ref.x, servers });
+    for (const tab of this.tabs) for (const chunk of tab.chunks) add(chunk.ref);
+    for (const tab of this.tabRoots) {
+      if (tab.chunks && !Array.isArray(tab.chunks)) add(tab.chunks.index);
+      if (tab.blob) add(tab.blob);
+    }
+    return [...holds.values()];
+  }
+
+  /**
+   * Call after the root a save returned has been published. Returns the files that earlier saves stopped using
+   * and that are now safe to delete (one save later than they were replaced; none that the sheet still uses).
+   */
+  publishedBlobs(): BlobHold[] {
+    return this.janitor.published(this.blobHolds());
   }
 
   // --- formulas stored by id (spec 4.1) ------------------------------------------------------
@@ -372,10 +404,10 @@ export class BigSheetStore {
     for (const [key, body] of withFormulas) {
       this.cache.set(key, body);
       this.bodyEpoch.set(key, this.epoch);
-      this.dirty.add(key);
+      this.touch(key);
     }
     for (let t = 0; t < this.tabs.length; t++) this.forceTabs.add(t);
-    this.metaDirty = true;
+    this.metaDirty = true; this.metaAt = ++this.changes;
     this.emit();
     return true;
   }
@@ -446,6 +478,7 @@ export class BigSheetStore {
         const current = this.tabs[tab]?.chunks[chunk];
         if (!current || current.ref !== entry.ref) {
           this.loading.delete(key);
+          this.emit();
           return { rows: [], cells: {} } as ChunkBody;
         }
         // The current column ids (they change when columns are inserted or deleted).
@@ -463,10 +496,19 @@ export class BigSheetStore {
         this.emit();
         return body;
       });
-      pending.catch(() => this.loading.delete(key));
+      pending.catch(() => {
+        this.loading.delete(key);
+        this.emit(); // the "loading" status goes away even when the download failed
+      });
       this.loading.set(key, pending);
+      this.emit(); // ... and comes on as soon as a download starts
     }
     return pending;
+  }
+
+  /** How many chunks are downloading right now (for a "Loading…" indicator). */
+  get loadingCount(): number {
+    return this.loading.size;
   }
 
   /** The cell if its chunk is in memory; `undefined` when not loaded yet, `null` when empty. */
@@ -502,6 +544,22 @@ export class BigSheetStore {
     return this.dirty.size;
   }
 
+  /** Is anything not saved yet: an edited chunk, or a change to the tabs (names, colours, order) that touches no chunk? */
+  get hasChanges(): boolean {
+    return this.dirty.size > 0 || this.metaDirty;
+  }
+
+  /** Goes up with every real change; compare it before and after a save to see whether something was edited meanwhile. */
+  get changeCount(): number {
+    return this.changes;
+  }
+
+  /** Marks a chunk as edited. */
+  private touch(key: string): void {
+    this.dirty.add(key);
+    this.dirtyAt.set(key, ++this.changes);
+  }
+
   /** Parses what the user typed: a number when it reads as one, else text; empty clears the value. */
   static parseInput(text: string, previous?: WorkbookCell): WorkbookCell | undefined {
     const trimmed = text.trim();
@@ -513,7 +571,12 @@ export class BigSheetStore {
   }
 
   async setCell(tab: number, row: number, col: number, text: string): Promise<void> {
-    await this.edit(tab, row, col, row, col, (cell) => BigSheetStore.parseInput(text, cell));
+    await this.edit(tab, row, col, row, col, (cell) => {
+      const next = BigSheetStore.parseInput(text, cell);
+      // Pressing Enter on a cell without changing it (or typing the number it already shows) leaves it exactly as it is.
+      if (cell && !cell.formula && next && next.value === cell.value) return cell;
+      return next;
+    });
   }
 
   /**
@@ -621,6 +684,9 @@ export class BigSheetStore {
   async setLayout(tab: number, patch: Partial<TabLayout>): Promise<void> {
     const body = await this.load(tab, 0);
     const info = this.tabs[tab];
+    // Writing what is already there (the same zoom, the same column width) is not a change.
+    const differs = LAYOUT_KEYS.some((key) => key in patch && JSON.stringify(patch[key]) !== JSON.stringify(info.layout[key]));
+    if (!differs) return;
     for (const key of LAYOUT_KEYS) {
       if (!(key in patch)) continue;
       const value = patch[key];
@@ -632,7 +698,7 @@ export class BigSheetStore {
         (info.layout as Record<string, unknown>)[key] = value;
       }
     }
-    this.dirty.add(this.key(tab, 0));
+    this.touch(this.key(tab, 0));
     this.emit();
   }
 
@@ -680,7 +746,9 @@ export class BigSheetStore {
     }
     this.cache = cache;
     this.dirty = snap.dirty;
+    this.dirtyAt = new Map();
     this.metaDirty = snap.metaDirty;
+    this.metaAt = ++this.changes;
     this.loading.clear();
   }
 
@@ -758,7 +826,7 @@ export class BigSheetStore {
       if (value === undefined) delete head[key];
       else head[key] = value;
     }
-    this.dirty.add(this.key(tab, 0));
+    this.touch(this.key(tab, 0));
     finish();
     this.emit();
   }
@@ -778,7 +846,7 @@ export class BigSheetStore {
       this.idCounter += edit.count;
       info.chunks[k] = { ...entry, rowCount: entry.rowCount + edit.count, ...(this.refsById ? { runs: body.rows } : {}) };
       for (let j = k + 1; j < info.chunks.length; j++) info.chunks[j] = { ...info.chunks[j], rowStart: info.chunks[j].rowStart + edit.count };
-      this.dirty.add(this.key(tab, k));
+      this.touch(this.key(tab, k));
     }
     info.rows += edit.count;
   }
@@ -822,7 +890,7 @@ export class BigSheetStore {
             const b = hi - start;
             body.cells = moveCells(body.cells, (row, col) => (row >= a && row < b ? null : [row >= b ? row - gone : row, col]));
             body.rows = deleteRuns(padRuns(body.rows ?? [], entry.rowCount), a, gone);
-            this.dirty.add(this.key(tab, k));
+            this.touch(this.key(tab, k));
           } else {
             // Every row of the chunk is deleted: it is simply emptied (nothing to download).
             this.cache.delete(this.key(tab, k));
@@ -892,7 +960,7 @@ export class BigSheetStore {
     for (const key of Object.keys(next) as (keyof typeof next)[]) if (next[key] === undefined) delete next[key];
     this.tabRoots[tab] = next;
     if (patch.name !== undefined) this.tabs[tab].name = patch.name;
-    this.metaDirty = true;
+    this.metaDirty = true; this.metaAt = ++this.changes;
     finish();
     this.emit();
   }
@@ -929,8 +997,8 @@ export class BigSheetStore {
     if (this.refsById) this.tabs[index].chunks[0] = { ...entry, runs: body.rows };
     this.cache.set(this.key(index, 0), body);
     this.bodyEpoch.set(this.key(index, 0), this.epoch);
-    this.dirty.add(this.key(index, 0));
-    this.metaDirty = true;
+    this.touch(this.key(index, 0));
+    this.metaDirty = true; this.metaAt = ++this.changes;
     finish();
     this.emit();
     return index;
@@ -1013,6 +1081,7 @@ export class BigSheetStore {
       if (now !== undefined) dirty.add(this.key(now, chunk));
     }
     this.dirty = dirty;
+    this.dirtyAt = new Map(); // chunk names moved: a save that is running now clears nothing by name
     this.loading.clear();
     // Formulas that name a tab that is now gone read #REF! whichever chunk they are in (the ids of unopened chunks do already).
     const kept = new Set(order);
@@ -1031,7 +1100,7 @@ export class BigSheetStore {
     }
     this.tabs = order.map((old) => this.tabs[old]);
     this.tabRoots = order.map((old, now) => ({ ...this.tabRoots[old], order: now }));
-    this.metaDirty = true;
+    this.metaDirty = true; this.metaAt = ++this.changes;
     this.emit();
   }
 
@@ -1066,7 +1135,7 @@ export class BigSheetStore {
       tabInfo.rows = Math.max(tabInfo.rows, item.row + 1);
       tabInfo.cols = Math.max(tabInfo.cols, item.col + 1);
       if (tabInfo.colIds.length < tabInfo.cols) tabInfo.colIds = padCols(tabInfo.colIds, tabInfo.cols);
-      if (markDirty) this.dirty.add(key);
+      if (markDirty) this.touch(key);
     }
     this.emit();
   }
@@ -1077,7 +1146,10 @@ export class BigSheetStore {
    */
   async save(options: UploadOptions): Promise<SheetRootV2> {
     if (this.dirty.size === 0 && !this.metaDirty) return this.root;
+    const stamp = this.changes;
+    const metaStamp = this.metaAt;
     const keys = [...this.dirty];
+    const sentAt = new Map(keys.map((key) => [key, this.dirtyAt.get(key)] as const));
     const staged: StagedBlob[] = [];
     const targets: { tab: number; chunk: number }[] = [];
     // First every changed chunk gets its row ids (rows added past the end get new ids when formulas are stored by id),
@@ -1164,7 +1236,20 @@ export class BigSheetStore {
     Object.assign(this.root, root);
     if (!this.byId) delete this.root.refs; // Object.assign cannot remove a key another store set on the shared object
     this.tabRoots = root.tabs.map((tab) => ({ ...tab }));
-    this.markSaved();
+    if (!this.markSaved(stamp)) {
+      // Something was edited while the upload ran: only what changed since stays unsaved (the next save uploads just that).
+      for (const [key, at] of sentAt) {
+        if (at !== undefined && this.dirtyAt.get(key) === at) {
+          this.dirty.delete(key);
+          this.dirtyAt.delete(key);
+        }
+      }
+      if (this.metaAt === metaStamp) {
+        this.metaDirty = false;
+        this.forceTabs.clear();
+      }
+      this.emit();
+    }
     return root;
   }
 
@@ -1182,11 +1267,17 @@ export class BigSheetStore {
     if (id) this.root.activeSheetId = id;
   }
 
-  /** Everything now counts as saved (after `save`, or after an in-memory store was written out as a document). */
-  markSaved(): void {
+  /**
+   * Everything now counts as saved (after `save`, or after an in-memory store was written out as a document).
+   * `stamp` is `changeCount` from when the save began: when something was edited since, the save did not
+   * include it, so nothing is marked saved (returns false) and the next save writes it.
+   */
+  markSaved(stamp?: number): boolean {
+    if (stamp !== undefined && stamp !== this.changes) return false;
     this.metaDirty = false;
     this.forceTabs.clear();
     this.dirty.clear();
+    this.dirtyAt.clear();
     // Structural steps describe the state from before this save; once it is saved they (and the steps below them) cannot be undone.
     let last = -1;
     this.undoStack.forEach((step, i) => {
@@ -1194,6 +1285,7 @@ export class BigSheetStore {
     });
     if (last >= 0) this.undoStack.splice(0, last + 1);
     this.emit();
+    return true;
   }
 }
 

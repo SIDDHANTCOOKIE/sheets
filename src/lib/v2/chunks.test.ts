@@ -1,11 +1,11 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { buildSheetEvent, decodeSheetEvent, decryptWithSecret, generateDocKeys, type TabMemory } from "../crypto";
+import { buildSheetEvent, decodeSheetEvent, decryptWithSecret, generateDocKeys, sheetEventFromRoot, type TabMemory } from "../crypto";
 import { createEmptyWorkbook, type WorkbookCell, type WorkbookDocument, type WorkbookSheet } from "../workbook";
 import { MAX_CHUNK_BYTES, MIN_CHUNK_BYTES, assembleChunks, fillBytes, planTab, type ChunkMemory } from "./chunks";
 import { forgetServerLimits, prepareTab, uploadFrames, chunkLimitFor } from "./blossom";
 import { unframe } from "./codec";
 import type { UploadProgress } from "./progress";
-import { isSheetRootV2, parseRootV2, splitTab, type SheetRootV2 } from "./root";
+import { buildInlineRoot, isSheetRootV2, parseRootV2, splitTab, type SheetRootV2 } from "./root";
 import { fakeBlossom, localSigner } from "./testUtils";
 
 const A = "https://a.example";
@@ -298,10 +298,11 @@ describe("reading older formats", () => {
     expect(loaded.sheets[0].cells).toEqual(doc.sheets[0].cells);
   });
 
-  it("still reads an inline root", async () => {
+  it("still reads an inline root (sheets saved before inline saves were removed)", async () => {
     const keys = generateDocKeys();
     const doc = docOf(noisySheet(5, 3));
-    const event = await buildSheetEvent({ sheetId: "s", document: doc, viewKey: keys.viewKey, editKey: keys.editKey });
+    const event = sheetEventFromRoot({ sheetId: "s", viewKey: keys.viewKey, editKey: keys.editKey }, await buildInlineRoot(doc));
+    expect(event.tags).toContainEqual(["storage", "inline"]);
     const loaded = await decodeSheetEvent(event, keys.viewKey);
     expect(loaded.sheets[0].cells).toEqual(doc.sheets[0].cells);
   });
