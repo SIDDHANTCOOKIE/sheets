@@ -1,6 +1,7 @@
 // Ported from Formstr Pages (formstr-hq/nostr-docs, src/collab/NostrYjsProvider.ts). Same design: relays are
 // pub/sub for view-key-encrypted Yjs sync messages and awareness updates, signed by per-tab session keys.
-// Sheets keep their edit key, so who may write is fixed: a session attested by the sheet's edit key.
+// Who may write comes from a write policy, as in Pages: the roster's open mode, or its authors (the owner and the listed
+// editors); an older sheet's author is its edit key.
 import type * as Y from "yjs";
 import { Awareness, applyAwarenessUpdate, encodeAwarenessUpdate, removeAwarenessStates } from "y-protocols/awareness";
 import { messageYjsSyncStep1, readSyncMessage, writeSyncStep1, writeUpdate } from "y-protocols/sync";
@@ -19,6 +20,14 @@ const REMOTE_ORIGIN = Symbol("sheets-collab-remote");
 const SYNC_STEP_INTERVAL_MS = 60_000;
 const PRESENCE_HEARTBEAT_MS = 15_000;
 const PRESENCE_THROTTLE_MS = 200;
+/** Minimum gap between policy reloads asked for by an unknown writer. */
+const POLICY_RECHECK_MS = 5_000;
+
+/** Who may change the sheet live: anyone with the view key (open), else a session attested by one of `authors`. */
+export interface WritePolicy {
+  open: boolean;
+  authors: Set<string>;
+}
 
 function toBase64(bytes: Uint8Array): string {
   let text = "";
@@ -36,8 +45,8 @@ function fromBase64(text: string): Uint8Array {
 export interface CollabProviderOptions {
   ydoc: Y.Doc;
   viewKey: string;
-  /** The sheet's edit pubkey: only sessions attested by it may change the sheet. */
-  editPubkey: string;
+  /** Loads who may write; re-run every minute so roster changes (an editor removed) apply. */
+  loadWritePolicy: () => Promise<WritePolicy>;
   relays: string[];
   session: Session;
   /** The person's own signer, used once for the "who am I" attestation (optional). */
@@ -57,7 +66,10 @@ export class CollabProvider {
   private readonly relays: string[];
   private readonly session: Session;
   private readonly signer: AttestSigner | null;
-  private readonly editPubkey: string;
+  private readonly loadWritePolicy: () => Promise<WritePolicy>;
+  /** Until the first policy loads, nobody else may write. */
+  private writePolicy: Promise<WritePolicy> = Promise.resolve({ open: false, authors: new Set() });
+  private lastPolicyRecheck = 0;
   private readonly conversationKey: Uint8Array;
   private readonly clientOwners = new Map<number, string>();
   private unobserve: (() => void) | null = null;
@@ -98,7 +110,7 @@ export class CollabProvider {
     this.relays = options.relays;
     this.session = options.session;
     this.signer = options.signer;
-    this.editPubkey = options.editPubkey;
+    this.loadWritePolicy = options.loadWritePolicy;
     this.conversationKey = viewKeyConversationKey(options.viewKey);
     this.sessionPubkey = options.session.sessionPubkey;
     this.awareness = new Awareness(this.ydoc);
@@ -113,10 +125,11 @@ export class CollabProvider {
     this.awareness.on("change", this.onAwarenessChange);
     const handle = dataLayer.observe(
       [{ kinds: [KIND_SHEET_CRDT_OP, KIND_SHEET_PRESENCE], "#a": [this.room] }],
-      { onEvent: (event) => this.handleIncoming(event as Event) },
+      { onEvent: (event) => void this.handleIncoming(event as Event) },
       { relays: this.relays },
     );
     this.unobserve = () => handle.unobserve();
+    this.refreshWritePolicy();
     void attestIfPossible(this.session, this.signer).then(() => {
       if (this.session.realPubkey) {
         this.identities.set(this.sessionPubkey, this.session.realPubkey);
@@ -124,12 +137,32 @@ export class CollabProvider {
       }
     });
     this.sendSyncStep1();
-    this.syncInterval = setInterval(() => this.sendSyncStep1(), SYNC_STEP_INTERVAL_MS);
+    this.syncInterval = setInterval(() => {
+      this.refreshWritePolicy();
+      this.sendSyncStep1();
+    }, SYNC_STEP_INTERVAL_MS);
     window.addEventListener("online", this.onOnline);
     this.heartbeatInterval = setInterval(
       () => this.publish(KIND_SHEET_PRESENCE, encodeAwarenessUpdate(this.awareness, [this.ydoc.clientID])),
       PRESENCE_HEARTBEAT_MS,
     );
+  }
+
+  private refreshWritePolicy(): Promise<WritePolicy> {
+    const previous = this.writePolicy;
+    // A failed reload (relays unreachable) keeps the previous policy.
+    this.writePolicy = this.loadWritePolicy().catch(() => previous);
+    return this.writePolicy;
+  }
+
+  /** An attested writer we don't know may have just been added: reload (rate limited) and, if allowed, ask again. */
+  private recheckPolicyFor(pubkeys: string[]): void {
+    const now = Date.now();
+    if (now - this.lastPolicyRecheck < POLICY_RECHECK_MS) return;
+    this.lastPolicyRecheck = now;
+    void this.refreshWritePolicy().then((policy) => {
+      if (!this.destroyed && (policy.open || pubkeys.some((key) => policy.authors.has(key)))) this.sendSyncStep1();
+    });
   }
 
   /** Asks the others for what this tab is missing (also answered by them with their state). */
@@ -157,7 +190,7 @@ export class CollabProvider {
     applyAwarenessUpdate(this.awareness, bytes, REMOTE_ORIGIN);
   }
 
-  private handleIncoming(event: Event): void {
+  private async handleIncoming(event: Event): Promise<void> {
     if (this.destroyed || event.pubkey === this.sessionPubkey) return;
     if (!verifyEvent(event)) return;
     let bytes: Uint8Array;
@@ -176,9 +209,12 @@ export class CollabProvider {
       this.identities.set(event.pubkey, realPubkey);
       this.onIdentity?.();
     }
-    // Decrypting only proves the sender can read the sheet. Changing it (or showing up as a collaborator)
-    // needs the sheet's edit key.
-    const canWrite = editPubkey === this.editPubkey;
+    // Decrypting only proves the sender can read the sheet. Changing it (or showing up as a collaborator) needs the
+    // write policy: open mode, or an attestation by the owner, a listed editor, or (older sheets) the edit key.
+    const policy = await this.writePolicy;
+    if (this.destroyed) return;
+    const canWrite = policy.open || (!!realPubkey && policy.authors.has(realPubkey)) || (!!editPubkey && policy.authors.has(editPubkey));
+    if (!canWrite && (realPubkey || editPubkey)) this.recheckPolicyFor([realPubkey, editPubkey].filter((key): key is string => !!key));
     if (event.kind === KIND_SHEET_PRESENCE) {
       if (!canWrite) return;
       try {

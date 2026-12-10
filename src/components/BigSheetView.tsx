@@ -27,6 +27,7 @@ import { NoStorageServerError, type SheetRootV2 } from "../lib/v2/root";
 import { deleteBlobs } from "../lib/v2/blossom";
 import { uploadProgress } from "../lib/v2/progress";
 import type { LibraryEntry } from "../lib/types";
+import { canEditEntry } from "../lib/types";
 import type { WorkbookCell, WorkbookDocument } from "../lib/workbook";
 import { cellDisplay } from "../lib/workbook/format";
 import { BigFindBar } from "./BigFindBar";
@@ -234,7 +235,7 @@ export function BigSheetView({
   const refBase = useRef<string | null>(null);
   /** How far the cell editor's text is scrolled sideways (the colour layer follows it). */
   const [editScroll, setEditScroll] = useState(0);
-  const canEdit = BIG_SHEET_EDITING && !!entry.editKey;
+  const canEdit = BIG_SHEET_EDITING && canEditEntry(entry);
   // The grid's callbacks are created once, so they read the latest state through these refs.
   const live = useRef({ canEdit, editing, painting, tab });
   live.current = { canEdit, editing, painting, tab };
@@ -328,6 +329,7 @@ export function BigSheetView({
     ready,
     relays: auth.relays,
     signer: auth.signer ?? null,
+    rosterFor: library.rosterFor,
     onRemoteCells: (cells) => {
       void refreshRef.current(cells.map(pointRect));
       setVersion((n) => n + 1);

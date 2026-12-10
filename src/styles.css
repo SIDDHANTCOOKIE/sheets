@@ -3596,3 +3596,7 @@ pre {
 }
 .big-sheet-peer:first-child { margin-left: 0; }
 .big-sheet-peer.is-more { background: var(--muted, #666); }
+
+/* Multi-writer sheets: "Anyone with the link can edit". */
+.link-action.link-toggle { cursor: pointer; }
+.link-action.link-toggle input { margin-left: auto; width: 18px; height: 18px; accent-color: var(--accent, #ff5a36); }

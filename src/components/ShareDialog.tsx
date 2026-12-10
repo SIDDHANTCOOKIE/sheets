@@ -39,6 +39,9 @@ export function ShareDialog({
   const [error, setError] = useState("");
   const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
   const [copied, setCopied] = useState("");
+  /** Multi-writer sheets: "Anyone with the link can edit" (the roster's open mode); null while it is read. */
+  const [linkEditing, setLinkEditingState] = useState<boolean | null>(null);
+  const multiWriter = entry.access === "roster";
 
   const isOwner = entry.role === "owner";
   const ownerProfile = entry.ownerPubkey ? profiles.profiles.get(entry.ownerPubkey) : null;
@@ -49,6 +52,37 @@ export function ShareDialog({
     (entry.ownerPubkey ? shortNpub(entry.ownerPubkey) : "Sheet owner");
 
   const people = useMemo(() => entry.sharedWith, [entry.sharedWith]);
+
+  useEffect(() => {
+    if (!open || !multiWriter) return;
+    let stopped = false;
+    setLinkEditingState(null);
+    void library
+      .rosterFor(entry, true)
+      .then((roster) => !stopped && setLinkEditingState(roster?.mode === "open"))
+      .catch(() => !stopped && setLinkEditingState(false));
+    return () => {
+      stopped = true;
+    };
+    // Read once per opening of the dialog.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, multiWriter, entry.coordinate]);
+
+  const toggleLinkEditing = async () => {
+    if (linkEditing === null) return;
+    const next = !linkEditing;
+    setBusy("link");
+    setError("");
+    try {
+      await library.setLinkEditing(entry, next);
+      setLinkEditingState(next);
+      toast(next ? "Anyone with the link can now edit." : "Only the editors you added can edit now.", "success");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Couldn't change link access.");
+    } finally {
+      setBusy(null);
+    }
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -298,12 +332,36 @@ export function ShareDialog({
                 <Link2 size={17} />
               </span>
               <span>
-                <strong>Copy view link</strong>
-                <small>Anyone with the link can read this sheet.</small>
+                <strong>{multiWriter ? "Copy link" : "Copy view link"}</strong>
+                <small>
+                  {multiWriter
+                    ? linkEditing
+                      ? "Anyone with the link can read and edit this sheet."
+                      : "Anyone with the link can read. Editors you add above can also edit."
+                    : "Anyone with the link can read this sheet."}
+                </small>
               </span>
               {copied === "view" ? <Check size={16} /> : <Copy size={16} />}
             </button>
-            {entry.editKey && (
+            {multiWriter && isOwner && (
+              <label className="link-action link-toggle">
+                <span className="link-action-icon">
+                  <ShieldCheck size={17} />
+                </span>
+                <span>
+                  <strong>Anyone with the link can edit</strong>
+                  <small>Off: only you and the editors you add can change the sheet.</small>
+                </span>
+                <input
+                  type="checkbox"
+                  checked={!!linkEditing}
+                  disabled={linkEditing === null || busy === "link"}
+                  onChange={() => void toggleLinkEditing()}
+                  aria-label="Anyone with the link can edit"
+                />
+              </label>
+            )}
+            {entry.editKey && !multiWriter && (
               <button
                 type="button"
                 className="link-action"
@@ -325,9 +383,9 @@ export function ShareDialog({
         <div className="callout callout-warning">
           <AlertCircle size={16} />
           <p>
-            Removing access prevents new grants, but anyone who already opened this
-            sheet may have a local copy. Treat access removal as future-facing, not
-            a retroactive wipe.
+            {multiWriter
+              ? "Removing an editor stops their changes from counting right away, live and saved. They can still read the sheet if they kept the link, and anyone who opened it may have a copy."
+              : "Removing access prevents new grants, but anyone who already opened this sheet may have a local copy. Treat access removal as future-facing, not a retroactive wipe."}
           </p>
         </div>
       </div>

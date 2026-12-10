@@ -19,14 +19,17 @@ import {
   KIND_SHEET,
   KIND_SHEET_GRANT,
   KIND_SHEET_META,
+  KIND_SHEET_ROSTER,
   SHARE_HASH_PREFIX,
 } from "../lib/constants";
 import {
   buildSheetDeletionEvent,
   buildSheetEvent,
+  buildSheetRoot,
   decodeSheetEvent,
   decryptWithSecret,
   generateDocKeys,
+  sheetCopyTemplate,
   sheetEventFromRoot,
   storedBytesOf,
   storedBytesOfEvent,
@@ -64,6 +67,22 @@ import {
 } from "../lib/local";
 import { mergeRelays, randomId, toNpub } from "../lib/utils";
 import { encodeNKeys, decodeNKeys } from "../lib/nkeys";
+import {
+  canWrite as rosterCanWrite,
+  copiesFilter,
+  decodeRoster,
+  isAllowedCopy,
+  readableCopies,
+  removeMember,
+  rootAddress,
+  rosterD,
+  rosterTemplate,
+  selectTip,
+  upsertMember,
+  type SheetRoster,
+} from "../lib/sharing";
+import { collabRoom } from "../lib/collab/sessionKeys";
+import { canEditEntry } from "../lib/types";
 import type {
   Collaborator,
   LibraryEntry,
@@ -122,8 +141,12 @@ interface LibraryContextValue {
   saveUploadPrefs: (prefs: UploadPrefs) => void;
   /** Where a sheet's edited chunks are uploaded, and who signs (its own edit key; the user's signer only if the servers refuse that). */
   bigSheetUpload: (entry: LibraryEntry) => { servers: string[]; replicas: number; signer: FileSigner; fallbackSigner?: FileSigner };
-  /** Signs a big sheet's updated root with its edit key and publishes it. */
+  /** Signs a big sheet's updated root (its edit key, or the writer's own key on a multi-writer sheet) and publishes it. */
   publishBigRoot: (entry: LibraryEntry, root: SheetRootV2) => Promise<void>;
+  /** Multi-writer sheets: the owner's roster (who may write), read from the relays; null when there is none. */
+  rosterFor: (entry: LibraryEntry, fresh?: boolean) => Promise<SheetRoster | null>;
+  /** Multi-writer sheets, owner only: "Anyone with the link can edit" on or off (the roster's mode). */
+  setLinkEditing: (entry: LibraryEntry, open: boolean) => Promise<void>;
 }
 
 const LibraryContext = createContext<LibraryContextValue | undefined>(undefined);
@@ -193,6 +216,7 @@ function normalizeEntry(raw: unknown): LibraryEntry | null {
     lastEventAt: item.lastEventAt,
     lastEventId: item.lastEventId,
     source: item.source ?? (role === "owner" ? "owned" : "link"),
+    ...(item.access === "roster" ? { access: "roster" as const } : {}),
   };
 }
 
@@ -204,7 +228,8 @@ function grantToEntry(event: Event, payload: SheetGrantPayload): LibraryEntry | 
   const id = payload.sheetId || parseCoordinate(coordinate)?.id;
   if (!id) return null;
   const editKey =
-    payload.role === "editor" && isHexKey(payload.editKey) ? payload.editKey : undefined;
+    payload.access !== "roster" && payload.role === "editor" && isHexKey(payload.editKey) ? payload.editKey : undefined;
+  const roster = payload.access === "roster";
   return {
     id,
     coordinate,
@@ -212,7 +237,9 @@ function grantToEntry(event: Event, payload: SheetGrantPayload): LibraryEntry | 
     viewKey: payload.viewKey,
     editKey,
     title: payload.title || "Shared spreadsheet",
-    role: editKey ? "editor" : "viewer",
+    // A multi-writer sheet's role is what the owner said; the roster decides whether they can write.
+    role: roster ? payload.role : editKey ? "editor" : "viewer",
+    ...(roster ? { access: "roster" as const } : {}),
     ownerPubkey: payload.ownerPubkey || event.pubkey,
     ownerName: payload.ownerName,
     createdAt: payload.grantedAt || event.created_at * 1000,
@@ -497,28 +524,116 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     return [...urls];
   }, []);
 
+  // --- multi-writer sheets (Formstr Pages model) -------------------------------------------------
+  /** Rosters as last read, by root address. */
+  const rostersRef = useRef(new Map<string, SheetRoster | null>());
+  /** The latest copy of each allowed writer, as last read, by root address (used to keep their files). */
+  const copiesRef = useRef(new Map<string, Event[]>());
+
+  const ownerOf = (entry: LibraryEntry) => parseCoordinate(entry.coordinate)?.pubkey ?? entry.editPubkey;
+  const relaysOf = useCallback((entry: LibraryEntry) => mergeRelays(relays, entry.relayHints ?? []), [relays]);
+
+  const rosterFor = useCallback(
+    async (entry: LibraryEntry, fresh = false): Promise<SheetRoster | null> => {
+      if (!fresh && rostersRef.current.has(entry.coordinate)) return rostersRef.current.get(entry.coordinate) ?? null;
+      const owner = ownerOf(entry);
+      const event = await fetchLatestEvent(
+        relaysOf(entry),
+        { kinds: [KIND_SHEET_ROSTER], authors: [owner], "#d": [rosterD(owner, entry.id)], limit: 1 },
+        5000,
+      );
+      const roster = event ? decodeRoster(event, entry.viewKey) : null;
+      rostersRef.current.set(entry.coordinate, roster);
+      return roster;
+    },
+    [relaysOf],
+  );
+
+  /** Reads the roster, then the latest copy of every writer it allows, and picks the newest (Pages' resolution). */
+  const resolveCopies = useCallback(
+    async (entry: LibraryEntry): Promise<{ roster: SheetRoster | null; tip: Event | null; writer: boolean }> => {
+      const owner = ownerOf(entry);
+      const roster = await rosterFor(entry, true);
+      const found = await fetchEvents(relaysOf(entry), copiesFilter(owner, entry.id, roster, entry.viewKey), 7000);
+      // Relays keep one event per writer for a replaceable address; keep the newest of each in case they sent more.
+      const latest = new Map<string, Event>();
+      for (const event of readableCopies(found, entry.id, entry.viewKey)) {
+        if (!isAllowedCopy(event, owner, roster)) continue;
+        const known = latest.get(event.pubkey);
+        if (!known || event.created_at > known.created_at) latest.set(event.pubkey, event);
+      }
+      const copies = [...latest.values()];
+      copiesRef.current.set(entry.coordinate, copies);
+      return { roster, tip: selectTip(copies), writer: rosterCanWrite(owner, roster, pubkey) };
+    },
+    [pubkey, relaysOf, rosterFor],
+  );
+
+  /** Is this a multi-writer sheet? Known from the entry, or found out from a roster (a view link carries only the view key). */
+  const isRosterSheet = useCallback(
+    async (entry: LibraryEntry): Promise<boolean> => {
+      if (entry.access === "roster") return true;
+      if (entry.editKey) return false;
+      return (await rosterFor(entry)) !== null;
+    },
+    [rosterFor],
+  );
+
+  /** Marks a library entry as multi-writer and remembers whether this person may write. */
+  const noteAccess = useCallback(
+    (entry: LibraryEntry, writer: boolean) => {
+      const current = entriesRef.current.find((item) => item.coordinate === entry.coordinate);
+      if (!current || (current.access === "roster" && current.canWrite === writer)) return;
+      replaceEntries(entriesRef.current.map((item) => (item.coordinate === entry.coordinate ? { ...item, access: "roster", canWrite: writer } : item)));
+    },
+    [replaceEntries],
+  );
+
+  /** The newest saved version: the sheet's one event (older sheets), or the newest allowed copy (multi-writer). */
+  const latestVersion = useCallback(
+    async (entry: LibraryEntry): Promise<{ event: Event | null; writer?: boolean }> => {
+      if (await isRosterSheet(entry)) {
+        const { tip, writer } = await resolveCopies(entry);
+        noteAccess(entry, writer);
+        return { event: tip, writer };
+      }
+      const event = await fetchLatestEvent(
+        relaysOf(entry),
+        { kinds: [KIND_SHEET], authors: [entry.editPubkey], "#d": [entry.id], limit: 1 },
+        7000,
+      );
+      return { event };
+    },
+    [isRosterSheet, noteAccess, relaysOf, resolveCopies],
+  );
+
   const buildEvent = useCallback(
-    async (coordinate: string, params: Omit<Parameters<typeof buildSheetEvent>[0], "blossom">) => {
-      const attempt = (servers: string[]) => {
+    async (coordinate: string, params: Omit<Parameters<typeof buildSheetEvent>[0], "blossom" | "editKey"> & { editKey?: string }) => {
+      const attempt = async (servers: string[]) => {
         // Unticked servers are never uploaded to (they are still used to read sheets).
         const { off } = prefsRef.current;
         const ticked = servers.filter((url) => !off.includes(url));
         // Someone with no servers of their own (a share link) uploads to where the sheet already lives.
         const targets = ticked.length > 0 ? ticked : holdersFor(coordinate);
-        return buildSheetEvent({
-          ...params,
-          onSize: (bytes) => noteSize(coordinate, bytes),
-          blossom: {
-            servers: targets,
-            // Every ticked server gets every blob.
-            replicas: targets.length,
-            // Signed-in users sign uploads with their own account (servers such as blossom.formstr.app only accept known
-            // accounts, like Formstr Drive); someone with only a share link signs with the sheet's edit key.
-            signer: signer ?? undefined,
-            reuse: reuseFor(coordinate),
-            onProgress: uploadProgress.report,
-          },
-        });
+        const blossom = {
+          servers: targets,
+          // Every ticked server gets every blob.
+          replicas: targets.length,
+          // Signed-in users sign uploads with their own account (servers such as blossom.formstr.app only accept known
+          // accounts, like Formstr Drive); someone with only a share link signs with the sheet's edit key.
+          signer: signer ?? undefined,
+          reuse: reuseFor(coordinate),
+          onProgress: uploadProgress.report,
+        };
+        if (params.editKey) return buildSheetEvent({ ...params, editKey: params.editKey, onSize: (bytes) => noteSize(coordinate, bytes), blossom });
+        // A multi-writer sheet: this writer's own copy, signed with their own key.
+        if (!signer) throw new Error("Sign in to save this sheet.");
+        const root = await buildSheetRoot({ document: params.document, blossom, onSize: (bytes) => noteSize(coordinate, bytes) });
+        const template = sheetCopyTemplate(
+          { sheetId: params.sheetId, viewKey: params.viewKey, createdAt: params.createdAt ?? Math.floor(Date.now() / 1000), room: collabRoom(params.viewKey) },
+          root,
+        );
+        return (await signer.signEvent(template)) as Event;
       };
       try {
         return await attempt(serversRef.current);
@@ -696,8 +811,10 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       color: string,
     ): Promise<LibraryEntry> => {
       if (!signer || !pubkey) throw new Error("Please sign in first.");
-      const keys = generateDocKeys();
+      // A new sheet is multi-writer (Formstr Pages model): the owner's own copy at the owner's address, plus a roster.
+      const viewKey = generateDocKeys().viewKey;
       const id = randomId(12);
+      const coordinate = rootAddress(pubkey, id);
       const now = Date.now();
       const finalDocument: SheetDocument = {
         ...document,
@@ -705,20 +822,23 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         createdAt: now,
         updatedAt: now,
       };
-      const event = await buildEvent(coordinateFor(keys.editPubkey, id), {
+      const event = await buildEvent(coordinate, {
         sheetId: id,
         document: finalDocument,
-        viewKey: keys.viewKey,
-        editKey: keys.editKey,
+        viewKey,
         createdAt: Math.floor(now / 1000),
       });
+      const roster: SheetRoster = { v: 2, mode: "restricted", title, members: [] };
+      const rosterEvent = (await signer.signEvent(rosterTemplate(pubkey, id, roster, viewKey, Math.floor(now / 1000)))) as Event;
+      rostersRef.current.set(coordinate, roster);
       const ownerProfile = profileFor(pubkey);
       const entry: LibraryEntry = {
         id,
-        coordinate: coordinateFor(keys.editPubkey, id),
-        editPubkey: keys.editPubkey,
-        viewKey: keys.viewKey,
-        editKey: keys.editKey,
+        coordinate,
+        editPubkey: pubkey,
+        viewKey,
+        access: "roster",
+        canWrite: true,
         title,
         role: "owner",
         ownerPubkey: pubkey,
@@ -733,7 +853,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         lastEventAt: event.created_at * 1000,
         lastEventId: event.id,
         source: "owned",
-        storedBytes: sizesRef.current.get(coordinateFor(keys.editPubkey, id)),
+        storedBytes: sizesRef.current.get(coordinate),
       };
 
       saveDocCache(entry, finalDocument, {
@@ -746,6 +866,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       const next = [entry, ...entriesRef.current.filter((item) => item.coordinate !== entry.coordinate)];
       replaceEntries(next);
       void publishEvent(event, relays).catch(() => {});
+      void publishEvent(rosterEvent, relays).catch(() => {});
       void persistEntry(entry).catch(() => {
         setError("The sheet is saved on this device, but its library metadata didn't reach a relay.");
       });
@@ -777,27 +898,34 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       const servers = serversRef.current.length > 0 ? serversRef.current : await fetchServers();
       // Unticked servers are never uploaded to; every ticked one gets every blob.
       const targets = servers.filter((url) => !prefsRef.current.off.includes(url));
-      const keys = generateDocKeys();
+      const viewKey = generateDocKeys().viewKey;
       const id = randomId(12);
       const { root, summary } = await importXlsxToBlossom(file, {
         title,
         servers: targets,
         replicas: targets.length,
-        signer: signer ?? editKeySigner(keys.editKey),
+        signer,
         onProgress: uploadProgress.report,
         signal,
       });
-      const coordinate = coordinateFor(keys.editPubkey, id);
-      const event = sheetEventFromRoot({ sheetId: id, viewKey: keys.viewKey, editKey: keys.editKey }, root);
+      // A multi-writer sheet: the owner's copy and the roster.
+      const coordinate = rootAddress(pubkey, id);
+      const now = Math.floor(Date.now() / 1000);
+      const event = (await signer.signEvent(sheetCopyTemplate({ sheetId: id, viewKey, createdAt: now, room: collabRoom(viewKey) }, root))) as Event;
+      const roster: SheetRoster = { v: 2, mode: "restricted", title, members: [] };
+      const rosterEvent = (await signer.signEvent(rosterTemplate(pubkey, id, roster, viewKey, now))) as Event;
+      rostersRef.current.set(coordinate, roster);
       // No local copy of a streamed sheet exists (it would not fit), so the event must reach a relay.
       await publishEvent(event, relays);
+      void publishEvent(rosterEvent, relays).catch(() => {});
       const ownerProfile = profileFor(pubkey);
       const entry: LibraryEntry = {
         id,
         coordinate,
-        editPubkey: keys.editPubkey,
-        viewKey: keys.viewKey,
-        editKey: keys.editKey,
+        editPubkey: pubkey,
+        viewKey,
+        access: "roster",
+        canWrite: true,
         title,
         role: "owner",
         ownerPubkey: pubkey,
@@ -825,13 +953,15 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
 
   const bigSheetUpload = useCallback(
     (entry: LibraryEntry) => {
-      if (!entry.editKey) throw new Error("You can only view this sheet.");
+      if (!canEditEntry(entry)) throw new Error("You can only view this sheet.");
       const ticked = serversRef.current.filter((url) => !prefsRef.current.off.includes(url));
       const targets = ticked.length > 0 ? ticked : holdersFor(entry.coordinate);
+      const uploadSigner = signer ?? (entry.editKey ? editKeySigner(entry.editKey) : null);
+      if (!uploadSigner) throw new Error("Sign in to save this sheet.");
       return {
         servers: targets,
         replicas: targets.length,
-        signer: signer ?? editKeySigner(entry.editKey),
+        signer: uploadSigner,
       };
     },
     [holdersFor, signer],
@@ -839,10 +969,17 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
 
   const publishBigRoot = useCallback(
     async (entry: LibraryEntry, root: SheetRootV2) => {
-      if (!entry.editKey) throw new Error("You can only view this sheet.");
+      if (!canEditEntry(entry)) throw new Error("You can only view this sheet.");
       const previous = entry.lastEventAt ? Math.floor(entry.lastEventAt / 1000) : 0;
       const createdAt = Math.max(Math.floor(Date.now() / 1000), previous + 1);
-      const event = sheetEventFromRoot({ sheetId: entry.id, viewKey: entry.viewKey, editKey: entry.editKey, createdAt }, root);
+      let event: Event;
+      if (entry.editKey) {
+        event = sheetEventFromRoot({ sheetId: entry.id, viewKey: entry.viewKey, editKey: entry.editKey, createdAt }, root);
+      } else {
+        // A multi-writer sheet: this writer's own copy, signed with their own key.
+        if (!signer) throw new Error("Sign in to save this sheet.");
+        event = (await signer.signEvent(sheetCopyTemplate({ sheetId: entry.id, viewKey: entry.viewKey, createdAt, room: collabRoom(entry.viewKey) }, root))) as Event;
+      }
       const result = await publishEvent(event, relays);
       if ((await confirmStored(event, result.relays)) === "missing") throw new Error(NOT_STORED_MESSAGE);
       replaceEntries(
@@ -859,7 +996,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         ),
       );
     },
-    [relays, replaceEntries],
+    [relays, replaceEntries, signer],
   );
 
   const getEntry = useCallback(
@@ -948,11 +1085,8 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       if (local?.pending && Date.now() - local.savedAt < 15_000) {
         return { doc: local.doc, event: null, localOnly: true, pending: true };
       }
-      const event = await fetchLatestEvent(
-        relays,
-        { kinds: [KIND_SHEET], authors: [entry.editPubkey], "#d": [entry.id], limit: 1 },
-        7000,
-      );
+      const { event, writer } = await latestVersion(entry);
+      const access = writer === undefined ? {} : { canWrite: writer };
 
       if (event) {
         const remoteTime = event.created_at * 1000;
@@ -961,7 +1095,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
           (local.pending ||
             (local.savedAt > remoteTime && local.doc.updatedAt >= remoteTime))
         ) {
-          return { doc: local.doc, event, localOnly: false, pending: !!local.pending };
+          return { doc: local.doc, event, localOnly: false, pending: !!local.pending, ...access };
         }
         let remoteDocument: SheetDocument;
         try {
@@ -1004,24 +1138,20 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
           eventId: event.id,
           pending: false,
         });
-        return { doc: remoteDocument, event, localOnly: false, pending: false };
+        return { doc: remoteDocument, event, localOnly: false, pending: false, ...access };
       }
 
       if (local) {
-        return { doc: local.doc, event: null, localOnly: true, pending: !!local.pending };
+        return { doc: local.doc, event: null, localOnly: true, pending: !!local.pending, ...access };
       }
       throw new Error("This sheet has no saved data yet.");
     },
-    [relays, replaceEntries, reuseFor],
+    [latestVersion, replaceEntries, reuseFor],
   );
 
   const fetchRemoteDocument = useCallback(
     async (entry: LibraryEntry) => {
-      const event = await fetchLatestEvent(
-        relays,
-        { kinds: [KIND_SHEET], authors: [entry.editPubkey], "#d": [entry.id], limit: 1 },
-        7000,
-      );
+      const { event } = await latestVersion(entry);
       if (!event) return null;
       try {
         const doc = await decodeSheetEvent(
@@ -1038,14 +1168,16 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         throw new Error("Couldn't decrypt the latest version. The access keys may have changed.");
       }
     },
-    [relays, reuseFor],
+    [latestVersion, reuseFor],
   );
 
   // After a save is published, the files it replaced are deleted from the servers (one save later; see BlobJanitor).
   const janitorsRef = useRef(new Map<string, BlobJanitor>());
   const cleanUpAfterSave = useCallback(
     async (entry: LibraryEntry, before: BlobHold[], tabIds: string[]) => {
-      if (!entry.editKey) return;
+      if (!canEditEntry(entry)) return;
+      const deleteSigner = signer ?? (entry.editKey ? editKeySigner(entry.editKey) : null);
+      if (!deleteSigner) return;
       let janitor = janitorsRef.current.get(entry.coordinate);
       if (!janitor) {
         janitor = new BlobJanitor();
@@ -1055,17 +1187,34 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       janitor.seed(before);
       const due = janitor.published(holdsOfMemory(reuseFor(entry.coordinate), tabIds));
       savePendingDeletes(entry.coordinate, janitor.pending());
+      // On a multi-writer sheet another writer's latest copy may still use a file: those are never deleted.
+      const othersUse = new Set<string>();
+      if (entry.access === "roster") {
+        for (const copy of copiesRef.current.get(entry.coordinate) ?? []) {
+          if (copy.pubkey === pubkey) continue;
+          try {
+            const parsed: unknown = JSON.parse(decryptWithSecret(copy.content, entry.viewKey));
+            if (isSheetRootV2(parsed)) for (const hold of holdsOfRoot(parsed)) othersUse.add(hold.x);
+          } catch {
+            // Unreadable copies hold nothing we know of.
+          }
+        }
+      }
+      const safe = due.filter((hold) => !othersUse.has(hold.x));
       // Only files this person uploaded can be deleted by them (servers let the uploader delete); others are skipped.
-      if (due.length > 0) await deleteBlobs(due, { signer: signer ?? editKeySigner(entry.editKey) });
+      if (safe.length > 0) await deleteBlobs(safe, { signer: deleteSigner });
     },
-    [reuseFor, signer],
+    [pubkey, reuseFor, signer],
   );
 
   /** The files the latest published version of a sheet points at, read from its root only. */
   const publishedHolds = useCallback(
     async (entry: LibraryEntry): Promise<BlobHold[]> => {
       try {
-        const event = await fetchLatestEvent(relays, { kinds: [KIND_SHEET], authors: [entry.editPubkey], "#d": [entry.id], limit: 1 }, 3000);
+        // A multi-writer sheet: this writer's own previous copy (the files they replace are theirs).
+        const author = entry.access === "roster" ? pubkey : entry.editPubkey;
+        if (!author) return [];
+        const event = await fetchLatestEvent(relays, { kinds: [KIND_SHEET], authors: [author], "#d": [entry.id], limit: 1 }, 3000);
         if (!event) return [];
         const parsed: unknown = JSON.parse(decryptWithSecret(event.content, entry.viewKey));
         return isSheetRootV2(parsed) ? holdsOfRoot(parsed) : [];
@@ -1073,12 +1222,12 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         return [];
       }
     },
-    [relays],
+    [pubkey, relays],
   );
 
   const saveDocument = useCallback(
     async (entry: LibraryEntry, document: SheetDocument) => {
-      if (!entry.editKey) throw new Error("You have view-only access to this sheet.");
+      if (!canEditEntry(entry)) throw new Error("You have view-only access to this sheet.");
       let before = holdsOfMemory(reuseFor(entry.coordinate));
       // Opened from this device's copy: which files the published version uses is not known yet. Read them from
       // its root (no download), so the files this save replaces are deleted later instead of staying forever.
@@ -1174,7 +1323,20 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
 
   const deleteSheet = useCallback(
     async (entry: LibraryEntry) => {
-      if (entry.role === "owner" && entry.editKey) {
+      if (entry.role === "owner" && entry.access === "roster" && signer) {
+        // A multi-writer sheet: the owner asks relays to drop the sheet (every copy is under the root address).
+        try {
+          const deletion = (await signer.signEvent({
+            kind: 5,
+            created_at: Math.floor(Date.now() / 1000),
+            tags: [["a", entry.coordinate], ["k", String(KIND_SHEET)], ...(entry.lastEventId ? [["e", entry.lastEventId]] : [])],
+            content: "Delete spreadsheet",
+          })) as Event;
+          await publishEvent(deletion, relays);
+        } catch {
+          // Local removal still happens.
+        }
+      } else if (entry.role === "owner" && entry.editKey) {
         try {
           const deletion = buildSheetDeletionEvent({
             sheetId: entry.id,
@@ -1199,13 +1361,42 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         saveHiddenCoordinates(pubkey, Array.from(new Set([...currentHidden, entry.coordinate])));
       }
     },
-    [persistEntry, pubkey, relays, replaceEntries],
+    [persistEntry, pubkey, relays, replaceEntries, signer],
+  );
+
+  /** Owner only: publishes a changed roster (members, mode), keeping the title. */
+  const publishRoster = useCallback(
+    async (entry: LibraryEntry, change: (roster: SheetRoster) => SheetRoster) => {
+      if (!signer || !pubkey) throw new Error("Please sign in first.");
+      if (ownerOf(entry) !== pubkey) throw new Error("Only the owner can manage access.");
+      const current = (await rosterFor(entry, true)) ?? { v: 2 as const, mode: "restricted" as const, members: [] };
+      const next = change({ ...current, title: entry.title });
+      const event = (await signer.signEvent(rosterTemplate(pubkey, entry.id, next, entry.viewKey, Math.floor(Date.now() / 1000)))) as Event;
+      await publishEvent(event, relaysOf(entry));
+      rostersRef.current.set(entry.coordinate, next);
+    },
+    [pubkey, relaysOf, rosterFor, signer],
+  );
+
+  const setLinkEditing = useCallback(
+    // Unlike Pages, turning "anyone with the link can edit" on keeps the list of editors.
+    (entry: LibraryEntry, open: boolean) => publishRoster(entry, (roster) => ({ ...roster, mode: open ? "open" : "restricted" })),
+    [publishRoster],
   );
 
   const shareSheet = useCallback(
     async (entry: LibraryEntry, collaborator: Collaborator, role: "viewer" | "editor") => {
       if (!signer || !pubkey) throw new Error("Please sign in first.");
       if (entry.role !== "owner") throw new Error("Only the owner can manage access.");
+      const roster = entry.access === "roster";
+      // A multi-writer sheet: the roster decides who writes (adding an editor makes the sheet restricted, as in Pages).
+      if (roster) {
+        await publishRoster(entry, (current) => ({
+          ...current,
+          mode: role === "editor" ? "restricted" : current.mode,
+          members: upsertMember(current.members, collaborator.pubkey, role),
+        }));
+      }
       const now = Date.now();
       const recipientRelays = await fetchUserRelays(relays, collaborator.pubkey).catch(() => []);
       const grantRelays = mergeRelays(relays, entry.relayHints ?? [], recipientRelays);
@@ -1215,9 +1406,10 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         coordinate: entry.coordinate,
         editPubkey: entry.editPubkey,
         viewKey: entry.viewKey,
-        editKey: role === "editor" ? entry.editKey : undefined,
+        editKey: !roster && role === "editor" ? entry.editKey : undefined,
         title: entry.title,
         role,
+        ...(roster ? { access: "roster" as const } : {}),
         ownerPubkey: pubkey,
         ownerName: entry.ownerName,
         grantedAt: now,
@@ -1258,13 +1450,17 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       replaceEntries(next);
       await persistEntry(updated);
     },
-    [persistEntry, pubkey, relays, replaceEntries, signer],
+    [persistEntry, publishRoster, pubkey, relays, replaceEntries, signer],
   );
 
   const revokeAccess = useCallback(
     async (entry: LibraryEntry, targetPubkey: string) => {
       if (!signer || !pubkey) throw new Error("Please sign in first.");
       if (entry.role !== "owner") throw new Error("Only the owner can manage access.");
+      // A multi-writer sheet: taken off the roster, their copies stop counting and live edits are refused.
+      if (entry.access === "roster") {
+        await publishRoster(entry, (current) => ({ ...current, members: removeMember(current.members, targetPubkey) }));
+      }
       const recipientRelays = await fetchUserRelays(relays, targetPubkey).catch(() => []);
       const grantRelays = mergeRelays(relays, entry.relayHints ?? [], recipientRelays);
       const dTag = `${entry.id}:${targetPubkey}`;
@@ -1297,6 +1493,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         revoked: true,
         color: entry.color,
         relayHints: entry.relayHints,
+        ...(entry.access === "roster" ? { access: "roster" as const } : {}),
       };
       const content = await signer.nip44Encrypt(targetPubkey, JSON.stringify(payload));
       const signed = await signer.signEvent({
@@ -1325,25 +1522,50 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       replaceEntries(next);
       await persistEntry(updated);
     },
-    [persistEntry, pubkey, relays, replaceEntries, signer],
+    [persistEntry, publishRoster, pubkey, relays, replaceEntries, signer],
   );
 
   const subscribeToEntry = useCallback(
-    (entry: LibraryEntry, onEvent: (event: Event) => void) =>
-      subscribeSheet(mergeRelays(relays, entry.relayHints ?? []), entry.editPubkey, entry.id, onEvent),
-    [relays],
+    (entry: LibraryEntry, onEvent: (event: Event) => void) => {
+      if (entry.access !== "roster") return subscribeSheet(relaysOf(entry), entry.editPubkey, entry.id, onEvent);
+      // A multi-writer sheet: new copies by anyone the roster allows (by author, or by room in open mode).
+      let stopped = false;
+      let handle: { unobserve: () => void } | null = null;
+      void rosterFor(entry).then((roster) => {
+        if (stopped) return;
+        const owner = ownerOf(entry);
+        handle = dataLayer.observe(
+          [copiesFilter(owner, entry.id, roster, entry.viewKey)],
+          {
+            onEvent: (raw) => {
+              const event = raw as Event;
+              if (readableCopies([event], entry.id, entry.viewKey).length === 0) return;
+              if (!isAllowedCopy(event, owner, rostersRef.current.get(entry.coordinate) ?? roster)) return;
+              onEvent(event);
+            },
+          },
+          { relays: relaysOf(entry) },
+        );
+      });
+      return () => {
+        stopped = true;
+        handle?.unobserve();
+      };
+    },
+    [relaysOf, rosterFor],
   );
 
   const buildShareLink = useCallback(
     (entry: LibraryEntry, mode: "view" | "edit") => {
       const naddr = nip19.naddrEncode({
         kind: KIND_SHEET,
-        pubkey: entry.editPubkey,
+        pubkey: ownerOf(entry),
         identifier: entry.id,
         relays: entry.relayHints?.slice(0, 3) ?? relays.slice(0, 3),
       });
+      // A multi-writer sheet's link carries only the view key: the roster says who may edit (as in Pages).
       const keys: Record<string, string> = { viewKey: entry.viewKey };
-      if (mode === "edit" && entry.editKey) keys.editKey = entry.editKey;
+      if (mode === "edit" && entry.editKey && entry.access !== "roster") keys.editKey = entry.editKey;
       return `${window.location.origin}/s/${naddr}${SHARE_HASH_PREFIX}${encodeNKeys(keys)}`;
     },
     [relays],
@@ -1378,8 +1600,12 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       saveBlossomServers,
       uploadPrefs,
       saveUploadPrefs,
+      rosterFor,
+      setLinkEditing,
     }),
     [
+      rosterFor,
+      setLinkEditing,
       entries,
       loading,
       error,

@@ -41,6 +41,8 @@ import { collectReferencedPubkeys } from "../lib/workbook";
 import { exportActiveSheetCsv, exportSpreadsheet } from "../lib/xlsx";
 import { formatRelativeTime, shortNpub } from "../lib/utils";
 import type { LibraryEntry, SaveState, SheetDocument } from "../lib/types";
+import { canEditEntry } from "../lib/types";
+import { canWrite as rosterCanWrite } from "../lib/sharing";
 
 type RemoteUpdate = { doc: SheetDocument; event: Event };
 
@@ -91,7 +93,9 @@ export function Editor() {
     () => library.parseShareLink(naddr, location.hash),
     [library.parseShareLink, location.hash, naddr],
   );
-  const entry = useMemo<LibraryEntry | null>(() => {
+  /** Multi-writer sheets: what the roster says about this person (learned when the sheet loads). */
+  const [rosterAccess, setRosterAccess] = useState<boolean | undefined>(undefined);
+  const baseEntry = useMemo<LibraryEntry | null>(() => {
     if (!existing) return parsedLink;
     if (!parsedLink) return existing;
     return {
@@ -111,7 +115,13 @@ export function Editor() {
       lastEventId: existing.lastEventId ?? parsedLink.lastEventId,
     };
   }, [existing, parsedLink]);
-  const entryKey = entry ? `${entry.coordinate}|${entry.viewKey}|${entry.editKey ?? ""}` : "";
+  const entryKey = baseEntry ? `${baseEntry.coordinate}|${baseEntry.viewKey}|${baseEntry.editKey ?? ""}` : "";
+  useEffect(() => setRosterAccess(undefined), [entryKey]);
+  const entry = useMemo<LibraryEntry | null>(() => {
+    if (!baseEntry || rosterAccess === undefined) return baseEntry;
+    const role = baseEntry.role === "owner" ? "owner" : rosterAccess ? "editor" : "viewer";
+    return { ...baseEntry, access: "roster", canWrite: rosterAccess, role };
+  }, [baseEntry, rosterAccess]);
   const entryRef = useRef<LibraryEntry | null>(entry);
 
   const [sheetDocument, setSheetDocument] = useState<SheetDocument | null>(null);
@@ -165,7 +175,7 @@ export function Editor() {
   /** Goes up with every title edit, so a save can tell that the title changed while it was running. */
   const titleSeqRef = useRef(0);
 
-  const canEdit = !!entry?.editKey;
+  const canEdit = canEditEntry(entry);
 
   const updateSaveState = useCallback((next: SaveState) => {
     saveStateRef.current = next;
@@ -195,8 +205,8 @@ export function Editor() {
   const saveNow = useCallback(async () => {
     const currentEntry = entryRef.current;
     const currentDoc = documentRef.current;
-    if (!currentEntry?.editKey || !currentDoc) {
-      if (currentEntry && !currentEntry.editKey) updateSaveState("readonly");
+    if (!canEditEntry(currentEntry) || !currentDoc) {
+      if (currentEntry && !canEditEntry(currentEntry)) updateSaveState("readonly");
       return;
     }
     // Nothing was edited since the last save (or load): there is nothing to write, so no new version is published.
@@ -272,7 +282,7 @@ export function Editor() {
   saveNowRef.current = saveNow;
 
   const scheduleSave = useCallback(() => {
-    if (!entryRef.current?.editKey) return;
+    if (!canEditEntry(entryRef.current)) return;
     updateSaveState("unsaved");
     // With autosave off a change only marks the sheet unsaved; the user saves explicitly.
     if (!AUTOSAVE_ENABLED) return;
@@ -287,7 +297,7 @@ export function Editor() {
   /** The grid has (or no longer has) unsaved changes. */
   const handleGridDirty = useCallback(
     (isDirty: boolean) => {
-      if (!entryRef.current?.editKey || applyingRemoteRef.current) return;
+      if (!canEditEntry(entryRef.current) || applyingRemoteRef.current) return;
       if (isDirty) {
         markDirty();
         scheduleSave();
@@ -350,7 +360,7 @@ export function Editor() {
       });
       dirtyRef.current = false;
       setDirty(false);
-      updateSaveState(currentEntry.editKey ? "saved" : "readonly");
+      updateSaveState(canEditEntry(currentEntry) ? "saved" : "readonly");
       setRemoteUpdate(null);
       const referenced = collectReferencedPubkeys(prepared);
       if (referenced.length > 0) void profiles.ensureProfiles(referenced);
@@ -397,12 +407,15 @@ export function Editor() {
         const pending = !!result.pending;
         dirtyRef.current = pending;
         setDirty(pending);
+        // A multi-writer sheet says who may write through its roster; an older sheet through its edit key.
+        const writer = result.canWrite ?? canEditEntry(currentEntry);
+        if (result.canWrite !== undefined) setRosterAccess(result.canWrite);
         updateSaveState(
           result.localOnly || pending
-            ? currentEntry.editKey
+            ? writer
               ? "offline"
               : "readonly"
-            : currentEntry.editKey
+            : writer
               ? "saved"
               : "readonly",
         );
@@ -410,12 +423,23 @@ export function Editor() {
         const referenced = collectReferencedPubkeys(doc);
         if (referenced.length > 0) void profiles.ensureProfiles(referenced);
         if (currentEntry.source === "link" && auth.pubkey) library.addLinkEntry(currentEntry);
-        if (AUTOSAVE_ENABLED && pending && currentEntry.editKey) {
+        if (AUTOSAVE_ENABLED && pending && writer) {
           window.setTimeout(() => void saveNowRef.current(), 1200);
         }
       })
       .catch((err) => {
         if (cancelled) return;
+        // A large sheet opens in its own view: on a multi-writer sheet, learn from the roster whether this person may write.
+        if (err instanceof SheetTooLargeToOpenError && !currentEntry.editKey) {
+          void library
+            .rosterFor(currentEntry)
+            .then((roster) => {
+              if (cancelled) return;
+              const owner = currentEntry.coordinate.split(":")[1];
+              if (roster || currentEntry.access === "roster") setRosterAccess(rosterCanWrite(owner, roster, auth.pubkey));
+            })
+            .catch(() => {});
+        }
         setTooLarge(err instanceof SheetTooLargeToOpenError ? err.size : null);
         setBigRoot(err instanceof SheetTooLargeToOpenError ? (err.root ?? null) : null);
         if (err instanceof SheetTooLargeToOpenError && err.root) setTitle(err.root.title);
@@ -483,7 +507,7 @@ export function Editor() {
           remoteCheckRef.current = false;
         });
     });
-  }, [applyRemote, buildCurrentWorkbook, entryKey, library.fetchRemoteDocument, library.subscribeToEntry]);
+  }, [applyRemote, buildCurrentWorkbook, entryKey, rosterAccess, library.fetchRemoteDocument, library.subscribeToEntry]);
 
   /** A large sheet someone else changed the rows, columns or tabs of: open its newest saved version. */
   const reloadBigRoot = useCallback(() => {
@@ -545,7 +569,7 @@ export function Editor() {
     return () => {
       const currentEntry = entryRef.current;
       const currentDoc = documentRef.current;
-      if (currentEntry?.editKey && dirtyRef.current && currentDoc) {
+      if (canEditEntry(currentEntry) && dirtyRef.current && currentDoc) {
         void buildCurrentWorkbook(currentDoc, Date.now()).then((built) => {
           if (AUTOSAVE_ENABLED) {
             void library.saveDocument(currentEntry, built).catch(() => {});
@@ -560,7 +584,7 @@ export function Editor() {
   }, [buildCurrentWorkbook, library.saveDocument]);
 
   const handleTitleChange = (value: string) => {
-    if (!entryRef.current?.editKey) return;
+    if (!canEditEntry(entryRef.current)) return;
     setTitle(value);
     if (!value.trim()) return;
     if (documentRef.current) {
@@ -834,7 +858,7 @@ export function Editor() {
                     void copyLink("view");
                   }}
                 />
-                {entry.editKey && (
+                {entry.editKey && entry.access !== "roster" && (
                   <MenuItem
                     icon={<KeyRound size={15} />}
                     label="Copy edit link"

@@ -497,7 +497,7 @@ export function Dashboard() {
                                   void copyLink(entry, "view");
                                 }}
                               />
-                              {entry.editKey && (
+                              {entry.editKey && entry.access !== "roster" && (
                                 <MenuItem
                                   icon={<KeyRound size={15} />}
                                   label="Copy edit link"

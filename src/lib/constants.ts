@@ -6,6 +6,8 @@ export const KIND_SHEET = 33460;
 export const KIND_SHEET_GRANT = 33461;
 export const KIND_SHEET_META = 33462;
 export const KIND_SHEET_INDEX = KIND_SHEET_META;
+/** Who may write a sheet (Formstr Pages' multi-writer roster): owner-signed, encrypted with the view key, d = the sheet's root address. */
+export const KIND_SHEET_ROSTER = 33463;
 /** BUD-03: a user's list of Blossom servers, as `server` tags. */
 export const KIND_BLOSSOM_SERVERS = 10063;
 /** NIP-78 app data: which of the user's Blossom servers this app uploads to (follows the account across devices). */

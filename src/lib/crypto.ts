@@ -108,12 +108,13 @@ const MAX_PLAN_ATTEMPTS = 8;
 async function buildBlossomRootFor(
   doc: SheetDocument,
   context: BlossomContext | undefined,
-  editKey: string,
+  editKey: string | undefined,
 ): Promise<SheetRootV2> {
   const servers = sanitizeServers(context?.servers ?? []);
   if (!context || servers.length === 0) throw new NoStorageServerError();
   // Uploads are signed with the sheet's own edit key unless the caller gave another signer.
-  const signer = context.signer ?? editKeySigner(editKey);
+  if (!context.signer && !editKey) throw new Error("Sign in to save this sheet.");
+  const signer = context.signer ?? editKeySigner(editKey as string);
   const fallbackSigner = context.fallbackSigner;
 
   const replicas = Math.max(1, context.replicas ?? MAX_REPLICAS);
@@ -294,6 +295,17 @@ export async function buildSheetEvent(params: {
   onSize?: (bytes: number) => void;
 }): Promise<Event> {
   const createdAt = params.createdAt ?? Math.floor(Date.now() / 1000);
+  const rootValue = await buildSheetRoot(params);
+  return sheetEventFromRoot({ ...params, createdAt }, rootValue);
+}
+
+/** Uploads the sheet's chunks and returns the root that points at them (the caller encrypts and signs it). */
+export async function buildSheetRoot(params: {
+  document: SheetDocument;
+  editKey?: string;
+  blossom?: BlossomContext;
+  onSize?: (bytes: number) => void;
+}): Promise<SheetRootV2> {
   const rootValue = await buildBlossomRootFor(params.document, params.blossom, params.editKey).catch((error: unknown) => {
     // A missing server list is retried by the caller; anything else is a failed upload.
     if (!(error instanceof NoStorageServerError)) {
@@ -312,7 +324,28 @@ export async function buildSheetEvent(params: {
     throw error;
   });
   params.onSize?.(storedBytesOf(rootValue));
-  return sheetEventFromRoot({ ...params, createdAt }, rootValue);
+  return rootValue;
+}
+
+/**
+ * A writer's own copy of a multi-writer sheet (Formstr Pages model): the root encrypted with the view key, at
+ * `33460:<writer>:<d>`, tagged with the room so open-mode readers find it. The writer's own signer signs it.
+ */
+export function sheetCopyTemplate(params: { sheetId: string; viewKey: string; createdAt: number; room: string }, rootValue: SheetRootV2): EventTemplate {
+  return {
+    kind: KIND_SHEET,
+    created_at: params.createdAt,
+    tags: [
+      ["d", params.sheetId],
+      ["a", params.room],
+      ["t", "formstr-sheet"],
+      ["client", CLIENT_TAG],
+      ["encrypted", "nip44"],
+      ["v", String(ROOT_VERSION)],
+      ["storage", storageOf(rootValue)],
+    ],
+    content: encryptWithSecret(serializeRoot(rootValue), params.viewKey),
+  };
 }
 
 /** Encrypts a finished root with the view key and signs it with the sheet's edit key (no signer prompt). */

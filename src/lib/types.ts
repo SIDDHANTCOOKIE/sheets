@@ -44,6 +44,20 @@ export interface LibraryEntry {
   source?: "owned" | "grant" | "link";
   /** Bytes the sheet takes in storage (encrypted root plus its Blossom blobs), as last seen. */
   storedBytes?: number;
+  /**
+   * "roster": a multi-writer sheet (Formstr Pages model). `coordinate` is the owner's root address, every writer saves
+   * their own copy signed with their own key, and the owner's roster says who may write. There is no edit key.
+   * Absent: an older sheet, written by whoever holds its edit key.
+   */
+  access?: "roster";
+  /** Multi-writer sheets: may this person save (owner, listed editor, or open mode)? Known once the roster is read. */
+  canWrite?: boolean;
+}
+
+/** May this person change the sheet? An older sheet needs its edit key; a multi-writer sheet asks its roster. */
+export function canEditEntry<T extends Pick<LibraryEntry, "editKey" | "access" | "canWrite">>(entry: T | null | undefined): entry is T {
+  if (!entry) return false;
+  return entry.access === "roster" ? !!entry.canWrite : !!entry.editKey;
 }
 
 export interface SheetIndexPayload {
@@ -72,6 +86,8 @@ export interface SheetGrantPayload {
   revoked?: boolean;
   color?: string;
   relayHints?: string[];
+  /** "roster": a multi-writer sheet; the role is informational and the owner's roster decides who may write. */
+  access?: "roster";
 }
 
 export interface GrantRecord {
@@ -103,6 +119,8 @@ export interface LoadedDocument {
   event: Event | null;
   localOnly: boolean;
   pending: boolean;
+  /** Multi-writer sheets: may this person save (from the roster)? Absent for older sheets (the edit key decides). */
+  canWrite?: boolean;
 }
 
 export interface SheetTemplate {

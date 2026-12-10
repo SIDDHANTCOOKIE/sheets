@@ -3,7 +3,8 @@ import * as Y from "yjs";
 import type { BigSheetStore, CellAddress } from "../v2/bigSheet";
 import type { LibraryEntry } from "../types";
 import { mergeRelays } from "../utils";
-import { CollabProvider } from "./provider";
+import { CollabProvider, type WritePolicy } from "./provider";
+import { authorSet, isOpen, type SheetRoster } from "../sharing";
 import { SheetBinding } from "./sheetBinding";
 import { getOrCreateSession, type AttestSigner } from "./sessionKeys";
 
@@ -37,6 +38,8 @@ export function useSheetCollab(options: {
   ready: boolean;
   relays: string[];
   signer: AttestSigner | null;
+  /** Multi-writer sheets: the owner's roster, read fresh (decides who may write live). */
+  rosterFor: (entry: LibraryEntry, fresh?: boolean) => Promise<SheetRoster | null>;
   onRemoteCells: (cells: CellAddress[]) => void;
   onReloadNeeded: () => void;
   onLocalStructure: () => void;
@@ -58,10 +61,17 @@ export function useSheetCollab(options: {
     binding.onReloadNeeded = () => callbacks.current.onReloadNeeded();
     binding.onLocalStructure = () => callbacks.current.onLocalStructure();
     const session = getOrCreateSession(entry.coordinate, entry.viewKey, entry.editKey);
+    const owner = entry.coordinate.split(":")[1] ?? entry.editPubkey;
+    // As in Pages: a multi-writer sheet's roster says who may write; an older sheet's only author is its edit key.
+    const loadWritePolicy = async (): Promise<WritePolicy> => {
+      if (entry.access !== "roster") return { open: false, authors: new Set([entry.editPubkey]) };
+      const roster = await callbacks.current.rosterFor(entry, true);
+      return { open: isOpen(roster), authors: new Set(authorSet(owner, roster)) };
+    };
     const provider = new CollabProvider({
       ydoc,
       viewKey: entry.viewKey,
-      editPubkey: entry.editPubkey,
+      loadWritePolicy,
       relays: relayKey.split(","),
       session,
       signer: callbacks.current.signer,
@@ -123,7 +133,7 @@ export function useSheetCollab(options: {
     };
     // A new session for another sheet or other keys only.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [enabled, entry.coordinate, entry.viewKey, entry.editKey, entry.editPubkey, relayKey]);
+  }, [enabled, entry.coordinate, entry.viewKey, entry.editKey, entry.editPubkey, entry.access, relayKey]);
 
   // Each store (the sheet reopened) gets what the session already holds.
   useEffect(() => {
