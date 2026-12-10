@@ -42,7 +42,8 @@ import { exportActiveSheetCsv, exportSpreadsheet } from "../lib/xlsx";
 import { formatRelativeTime, shortNpub } from "../lib/utils";
 import type { LibraryEntry, SaveState, SheetDocument } from "../lib/types";
 import { canEditEntry } from "../lib/types";
-import { canWrite as rosterCanWrite } from "../lib/sharing";
+import { canWrite as rosterCanWrite, ROSTER_CHANGED_EVENT } from "../lib/sharing";
+import { UnlockScreen } from "./LoginModal";
 
 type RemoteUpdate = { doc: SheetDocument; event: Event };
 
@@ -117,11 +118,44 @@ export function Editor() {
   }, [existing, parsedLink]);
   const entryKey = baseEntry ? `${baseEntry.coordinate}|${baseEntry.viewKey}|${baseEntry.editKey ?? ""}` : "";
   useEffect(() => setRosterAccess(undefined), [entryKey]);
+  // Writing needs a signer: an account that is still locked (the link opened without unlocking) reads until unlocked.
+  const hasSigner = !!auth.signer;
   const entry = useMemo<LibraryEntry | null>(() => {
     if (!baseEntry || rosterAccess === undefined) return baseEntry;
     const role = baseEntry.role === "owner" ? "owner" : rosterAccess ? "editor" : "viewer";
-    return { ...baseEntry, access: "roster", canWrite: rosterAccess, role };
-  }, [baseEntry, rosterAccess]);
+    return { ...baseEntry, access: "roster", canWrite: rosterAccess && hasSigner, role };
+  }, [baseEntry, rosterAccess, hasSigner]);
+  const [unlockOpen, setUnlockOpen] = useState(false);
+  const lockedWriter = rosterAccess === true && !hasSigner;
+  useEffect(() => {
+    if (hasSigner) setUnlockOpen(false);
+  }, [hasSigner]);
+  // Multi-writer sheets: who may write can change while the sheet is open (an editor added or removed, open mode).
+  useEffect(() => {
+    if (!baseEntry || rosterAccess === undefined) return;
+    const current = baseEntry;
+    const owner = current.coordinate.split(":")[1];
+    let stopped = false;
+    const recheck = () =>
+      void library
+        .rosterFor(current, true)
+        .then((roster) => {
+          if (!stopped) setRosterAccess(rosterCanWrite(owner, roster, auth.pubkey));
+        })
+        .catch(() => {});
+    const onChanged = (event: unknown) => {
+      if ((event as CustomEvent<{ coordinate?: string }>).detail?.coordinate === current.coordinate) recheck();
+    };
+    window.addEventListener(ROSTER_CHANGED_EVENT, onChanged);
+    const timer = window.setInterval(recheck, 60_000);
+    return () => {
+      stopped = true;
+      window.removeEventListener(ROSTER_CHANGED_EVENT, onChanged);
+      window.clearInterval(timer);
+    };
+    // Re-armed per sheet, once its access is known.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [entryKey, rosterAccess === undefined, auth.pubkey]);
   const entryRef = useRef<LibraryEntry | null>(entry);
 
   const [sheetDocument, setSheetDocument] = useState<SheetDocument | null>(null);
@@ -902,6 +936,19 @@ export function Editor() {
           </Menu>
         </div>
       </header>
+
+      {lockedWriter && (
+        <div className="banner banner-info editor-banner">
+          <KeyRound size={16} />
+          <span>Your account is locked. Unlock it to edit this sheet.</span>
+          <button type="button" className="btn btn-outline btn-sm" onClick={() => setUnlockOpen(true)}>
+            Unlock
+          </button>
+        </div>
+      )}
+      <Dialog open={unlockOpen} onClose={() => setUnlockOpen(false)} title="Unlock to edit" size="md">
+        <UnlockScreen />
+      </Dialog>
 
       {remoteUpdate && (
         <div className="banner banner-info editor-banner">

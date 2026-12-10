@@ -116,6 +116,23 @@ describe("live collaboration: a sheet store kept in step through Yjs", () => {
     expect(fresh.cell(0, 1, 1)).toBeFalsy();
   });
 
+  it("a viewer's edits never enter the shared document, so they can't reach others later", async () => {
+    const { b, bb, ya } = await pair();
+    bb.writable = false;
+    await b.setCell(0, 4, 4, "viewer typed");
+    await flush();
+    expect([...ya.getMap("cells").keys()]).toEqual([]);
+  });
+
+  it("a roster change made here reaches the others' sessions", async () => {
+    const { ba, bb } = await pair();
+    const changed = vi.fn();
+    bb.onRosterChanged = changed;
+    ba.rosterChanged();
+    await flush();
+    expect(changed).toHaveBeenCalledTimes(1);
+  });
+
   it("an edit made after detaching is not sent", async () => {
     const { a, b, ba } = await pair();
     ba.detach();

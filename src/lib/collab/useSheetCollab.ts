@@ -4,7 +4,7 @@ import type { BigSheetStore, CellAddress } from "../v2/bigSheet";
 import type { LibraryEntry } from "../types";
 import { mergeRelays } from "../utils";
 import { CollabProvider, type WritePolicy } from "./provider";
-import { authorSet, isOpen, type SheetRoster } from "../sharing";
+import { authorSet, isOpen, ROSTER_CHANGED_EVENT, type SheetRoster } from "../sharing";
 import { SheetBinding } from "./sheetBinding";
 import { getOrCreateSession, type AttestSigner } from "./sessionKeys";
 
@@ -36,6 +36,8 @@ export function useSheetCollab(options: {
   entry: LibraryEntry;
   store: BigSheetStore;
   ready: boolean;
+  /** May this person write? A viewer's edits never enter the shared document. */
+  canWrite: boolean;
   relays: string[];
   signer: AttestSigner | null;
   /** Multi-writer sheets: the owner's roster, read fresh (decides who may write live). */
@@ -60,6 +62,19 @@ export function useSheetCollab(options: {
     binding.onRemoteCells = (cells) => callbacks.current.onRemoteCells(cells);
     binding.onReloadNeeded = () => callbacks.current.onReloadNeeded();
     binding.onLocalStructure = () => callbacks.current.onLocalStructure();
+    binding.writable = callbacks.current.canWrite;
+    // The owner changed the roster: everyone re-reads it now, and the page re-checks this person's own access.
+    binding.onRosterChanged = () => {
+      provider.refreshPolicyNow();
+      window.dispatchEvent(new CustomEvent(ROSTER_CHANGED_EVENT, { detail: { coordinate: entry.coordinate, fromSession: true } }));
+    };
+    const onRosterChanged = (event: Event) => {
+      const detail = (event as CustomEvent<{ coordinate?: string; fromSession?: boolean }>).detail;
+      if (detail?.coordinate !== entry.coordinate || detail.fromSession) return;
+      provider.refreshPolicyNow();
+      binding.rosterChanged();
+    };
+    window.addEventListener(ROSTER_CHANGED_EVENT, onRosterChanged);
     const session = getOrCreateSession(entry.coordinate, entry.viewKey, entry.editKey);
     const owner = entry.coordinate.split(":")[1] ?? entry.editPubkey;
     // As in Pages: a multi-writer sheet's roster says who may write; an older sheet's only author is its edit key.
@@ -124,6 +139,7 @@ export function useSheetCollab(options: {
     return () => {
       provider.awareness.off("update", onPresence);
       window.clearInterval(sweep);
+      window.removeEventListener(ROSTER_CHANGED_EVENT, onRosterChanged);
       provider.destroy();
       binding.destroy();
       ydoc.destroy();
@@ -148,6 +164,10 @@ export function useSheetCollab(options: {
       binding.detach();
     };
   }, [store, ready, enabled, entry.coordinate, entry.viewKey, relayKey]);
+
+  useEffect(() => {
+    if (bindingRef.current) bindingRef.current.writable = options.canWrite;
+  }, [options.canWrite]);
 
   /** Tells the others which tab and cells this person has selected. */
   const setPresence = useCallback((tabId: string | null, selection: Peer["selection"]) => {

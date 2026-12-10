@@ -155,6 +155,11 @@ export class CollabProvider {
     return this.writePolicy;
   }
 
+  /** The roster changed: re-read who may write now (not at the next minute). */
+  refreshPolicyNow(): void {
+    this.refreshWritePolicy();
+  }
+
   /** An attested writer we don't know may have just been added: reload (rate limited) and, if allowed, ask again. */
   private recheckPolicyFor(pubkeys: string[]): void {
     const now = Date.now();

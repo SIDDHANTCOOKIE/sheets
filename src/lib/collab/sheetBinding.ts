@@ -28,6 +28,10 @@ export class SheetBinding {
   onReloadNeeded?: () => void;
   /** This person changed rows, columns or tabs: save now, then call `structureSaved()`. */
   onLocalStructure?: () => void;
+  /** Someone changed who may write: re-read the roster now. */
+  onRosterChanged?: () => void;
+  /** Only someone who may write puts their edits into the shared document (a viewer's edits never enter it). */
+  writable = true;
 
   constructor(ydoc: Y.Doc) {
     this.ydoc = ydoc;
@@ -49,6 +53,7 @@ export class SheetBinding {
     this.detach();
     this.store = store;
     store.onLocalCells = (changes) => {
+      if (!this.writable) return;
       const gen = this.gen;
       this.ydoc.transact(() => {
         for (const change of changes) {
@@ -58,6 +63,7 @@ export class SheetBinding {
       }, LOCAL);
     };
     store.onLocalLayout = (tab, layout) => {
+      if (!this.writable) return;
       this.ydoc.transact(() => this.layouts.set(`${this.gen}|${store.tabMeta(tab).id}`, JSON.stringify(layout)), LOCAL);
     };
     store.onLocalStructure = () => this.onLocalStructure?.();
@@ -78,6 +84,11 @@ export class SheetBinding {
   /** The structural change made here is saved: everyone else reloads, and older cell positions stop counting. */
   structureSaved(): void {
     this.ydoc.transact(() => this.meta.set("gen", this.gen + 1), LOCAL);
+  }
+
+  /** The owner changed the roster: tells everyone in the session to re-read it now. */
+  rosterChanged(): void {
+    this.ydoc.transact(() => this.meta.set("roster", Date.now()), LOCAL);
   }
 
   destroy(): void {
@@ -155,5 +166,6 @@ export class SheetBinding {
   private readonly onMeta = (event: Y.YMapEvent<unknown>, transaction: Y.Transaction) => {
     if (transaction.origin === LOCAL) return;
     if (event.keysChanged.has("gen")) this.onReloadNeeded?.();
+    if (event.keysChanged.has("roster")) this.onRosterChanged?.();
   };
 }

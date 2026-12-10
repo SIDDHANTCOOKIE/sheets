@@ -350,7 +350,11 @@ export function ShareDialog({
                 </span>
                 <span>
                   <strong>Anyone with the link can edit</strong>
-                  <small>Off: only you and the editors you add can change the sheet.</small>
+                  <small>
+                    {linkEditing
+                      ? "On: anyone with the link can change the sheet."
+                      : "Off: only you and the editors you add can change the sheet."}
+                  </small>
                 </span>
                 <input
                   type="checkbox"

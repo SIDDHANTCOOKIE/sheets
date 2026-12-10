@@ -327,6 +327,7 @@ export function BigSheetView({
     entry,
     store,
     ready,
+    canWrite: canEdit,
     relays: auth.relays,
     signer: auth.signer ?? null,
     rosterFor: library.rosterFor,

@@ -77,6 +77,7 @@ import {
   rootAddress,
   rosterD,
   rosterTemplate,
+  ROSTER_CHANGED_EVENT,
   selectTip,
   upsertMember,
   type SheetRoster,
@@ -221,7 +222,10 @@ function normalizeEntry(raw: unknown): LibraryEntry | null {
 }
 
 function grantToEntry(event: Event, payload: SheetGrantPayload): LibraryEntry | null {
-  if (payload.revoked) return null;
+  // An older sheet's revoked grant removes it. On a multi-writer sheet the person still holds the view key (as in
+  // Pages), so it stays in their library as view-only; the roster no longer lets them write.
+  if (payload.revoked && payload.access !== "roster") return null;
+  if (payload.revoked) payload = { ...payload, role: "viewer" };
   if (!isHexKey(payload.viewKey) || !isHexKey(payload.editPubkey)) return null;
   if (payload.role !== "viewer" && payload.role !== "editor") return null;
   const coordinate = payload.coordinate || coordinateFor(payload.editPubkey, payload.sheetId);
@@ -584,7 +588,8 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     (entry: LibraryEntry, writer: boolean) => {
       const current = entriesRef.current.find((item) => item.coordinate === entry.coordinate);
       if (!current || (current.access === "roster" && current.canWrite === writer)) return;
-      replaceEntries(entriesRef.current.map((item) => (item.coordinate === entry.coordinate ? { ...item, access: "roster", canWrite: writer } : item)));
+      const role = current.role === "owner" ? "owner" : writer ? "editor" : "viewer";
+      replaceEntries(entriesRef.current.map((item) => (item.coordinate === entry.coordinate ? { ...item, access: "roster", canWrite: writer, role } : item)));
     },
     [replaceEntries],
   );
@@ -1374,6 +1379,8 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       const event = (await signer.signEvent(rosterTemplate(pubkey, entry.id, next, entry.viewKey, Math.floor(Date.now() / 1000)))) as Event;
       await publishEvent(event, relaysOf(entry));
       rostersRef.current.set(entry.coordinate, next);
+      // Open live sessions re-read who may write now instead of within a minute (see useSheetCollab).
+      window.dispatchEvent(new CustomEvent(ROSTER_CHANGED_EVENT, { detail: { coordinate: entry.coordinate } }));
     },
     [pubkey, relaysOf, rosterFor, signer],
   );
@@ -1389,6 +1396,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       if (!signer || !pubkey) throw new Error("Please sign in first.");
       if (entry.role !== "owner") throw new Error("Only the owner can manage access.");
       const roster = entry.access === "roster";
+      const recipientLookup = fetchUserRelays(relays, collaborator.pubkey).catch(() => [] as string[]);
       // A multi-writer sheet: the roster decides who writes (adding an editor makes the sheet restricted, as in Pages).
       if (roster) {
         await publishRoster(entry, (current) => ({
@@ -1398,7 +1406,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         }));
       }
       const now = Date.now();
-      const recipientRelays = await fetchUserRelays(relays, collaborator.pubkey).catch(() => []);
+      const recipientRelays = await recipientLookup;
       const grantRelays = mergeRelays(relays, entry.relayHints ?? [], recipientRelays);
       const payload: SheetGrantPayload = {
         version: 1,
@@ -1459,6 +1467,21 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       if (entry.role !== "owner") throw new Error("Only the owner can manage access.");
       // A multi-writer sheet: taken off the roster, their copies stop counting and live edits are refused.
       if (entry.access === "roster") {
+        // Readers ignore every copy of a removed writer. If theirs is the newest, the owner keeps that work by publishing
+        // the same version as the owner's own copy first (it points at the same files), so nothing they did is lost.
+        const { tip } = await resolveCopies(entry);
+        if (tip && tip.pubkey === targetPubkey) {
+          try {
+            const root: unknown = JSON.parse(decryptWithSecret(tip.content, entry.viewKey));
+            if (isSheetRootV2(root)) {
+              const createdAt = Math.max(Math.floor(Date.now() / 1000), tip.created_at + 1);
+              const kept = (await signer.signEvent(sheetCopyTemplate({ sheetId: entry.id, viewKey: entry.viewKey, createdAt, room: collabRoom(entry.viewKey) }, root))) as Event;
+              await publishEvent(kept, relaysOf(entry));
+            }
+          } catch {
+            // Their work could not be kept; removing them still goes ahead.
+          }
+        }
         await publishRoster(entry, (current) => ({ ...current, members: removeMember(current.members, targetPubkey) }));
       }
       const recipientRelays = await fetchUserRelays(relays, targetPubkey).catch(() => []);
@@ -1522,7 +1545,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       replaceEntries(next);
       await persistEntry(updated);
     },
-    [persistEntry, publishRoster, pubkey, relays, replaceEntries, signer],
+    [persistEntry, publishRoster, pubkey, relays, relaysOf, replaceEntries, resolveCopies, signer],
   );
 
   const subscribeToEntry = useCallback(

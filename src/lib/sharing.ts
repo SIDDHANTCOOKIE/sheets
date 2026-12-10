@@ -30,6 +30,9 @@ export interface SheetRoster {
   members: RosterMember[];
 }
 
+/** Fired on window (detail: { coordinate }) when this person changed a sheet's roster, or a live session learned of a change. */
+export const ROSTER_CHANGED_EVENT = "formstr-sheets:roster-changed";
+
 /** Future timestamps count as at most this far ahead when picking the newest copy (as in Pages). */
 export const MAX_CLOCK_SKEW_SEC = 300;
 
