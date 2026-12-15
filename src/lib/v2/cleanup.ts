@@ -3,6 +3,7 @@
 
 import type { TabMemory } from "../crypto";
 import type { SheetRootV2 } from "./root";
+import { kvGetJson, kvRemove, kvSetJson } from "../storage/kv";
 
 /** A stored file (by its hash) and the servers known to hold it. */
 export interface BlobHold {
@@ -71,7 +72,7 @@ const PENDING_PREFIX = "formstr-sheets:blob-pending:";
 /** Remembers which replaced files of a sheet still wait to be deleted (this device only). */
 export function loadPendingDeletes(sheet: string): BlobHold[] {
   try {
-    const list = JSON.parse(localStorage.getItem(PENDING_PREFIX + sheet) ?? "[]") as BlobHold[];
+    const list = kvGetJson<BlobHold[]>(PENDING_PREFIX + sheet) ?? [];
     return Array.isArray(list) ? list.filter((hold) => typeof hold?.x === "string" && Array.isArray(hold.servers)) : [];
   } catch {
     return [];
@@ -79,12 +80,9 @@ export function loadPendingDeletes(sheet: string): BlobHold[] {
 }
 
 export function savePendingDeletes(sheet: string, holds: BlobHold[]): void {
-  try {
-    if (holds.length === 0) localStorage.removeItem(PENDING_PREFIX + sheet);
-    else localStorage.setItem(PENDING_PREFIX + sheet, JSON.stringify(holds));
-  } catch {
-    // Storage full or blocked: those files are just not deleted.
-  }
+  // Storage full or blocked: those files are just not deleted.
+  if (holds.length === 0) kvRemove(PENDING_PREFIX + sheet);
+  else kvSetJson(PENDING_PREFIX + sheet, holds);
 }
 
 /** Every file a published root points at (its chunks, a tab's index blob, an older single-blob tab). */

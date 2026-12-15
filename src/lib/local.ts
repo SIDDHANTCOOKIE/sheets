@@ -1,32 +1,20 @@
 import type { DocCache, LibraryEntry, SheetDocument } from "./types";
+import { kvGet, kvGetJson, kvRemove, kvSet, kvSetJson } from "./storage/kv";
+import { readDocCopy, removeDocCopy, writeDocCopy } from "./storage/docs";
 
+// localStorage on the website, files in the desktop app (see storage/kv.ts and storage/docs.ts).
 const PREFIX = "formstr-sheets:";
 
 function read<T>(key: string): T | null {
-  try {
-    const raw = localStorage.getItem(PREFIX + key);
-    return raw ? (JSON.parse(raw) as T) : null;
-  } catch {
-    return null;
-  }
+  return kvGetJson<T>(PREFIX + key);
 }
 
 function write(key: string, value: unknown): boolean {
-  try {
-    localStorage.setItem(PREFIX + key, JSON.stringify(value));
-    return true;
-  } catch {
-    // quota / private mode failures
-    return false;
-  }
+  return kvSetJson(PREFIX + key, value);
 }
 
 function remove(key: string): void {
-  try {
-    localStorage.removeItem(PREFIX + key);
-  } catch {
-    // ignore
-  }
+  kvRemove(PREFIX + key);
 }
 
 export function loadLibraryCache(pubkey: string): LibraryEntry[] {
@@ -37,13 +25,14 @@ export function saveLibraryCache(pubkey: string, entries: LibraryEntry[]): void 
   write(`library:${pubkey}`, entries);
 }
 
-export function loadDocCache(entry: LibraryEntry): DocCache | null {
-  return read<DocCache>(`doc:${entry.coordinate}`);
+/** This device's copy of a sheet. Async: in the desktop app it is read from a file. */
+export function loadDocCache(entry: LibraryEntry): Promise<DocCache | null> {
+  return readDocCopy<DocCache>(entry.coordinate);
 }
 
 /**
  * Stores the device copy of a sheet. Returns false when it could not be stored
- * (usually because a large sheet exceeds the localStorage quota). In that case
+ * (on the website, usually because a large sheet exceeds the localStorage quota). In that case
  * any older copy is removed: left in place, an older copy marked pending would
  * be preferred on the next load over the newer version.
  */
@@ -52,20 +41,19 @@ export function saveDocCache(
   doc: SheetDocument,
   meta: { savedAt?: number; eventCreatedAt?: number; eventId?: string; pending?: boolean } = {},
 ): boolean {
-  const key = `doc:${entry.coordinate}`;
-  const stored = write(key, {
+  const stored = writeDocCopy(entry.coordinate, {
     doc,
     savedAt: meta.savedAt ?? Date.now(),
     eventCreatedAt: meta.eventCreatedAt,
     eventId: meta.eventId,
     pending: meta.pending,
   } satisfies DocCache);
-  if (!stored) remove(key);
+  if (!stored) removeDocCopy(entry.coordinate);
   return stored;
 }
 
 export function removeDocCache(entry: LibraryEntry): void {
-  remove(`doc:${entry.coordinate}`);
+  removeDocCopy(entry.coordinate);
 }
 
 export function clearLibraryCache(pubkey: string): void {
@@ -89,14 +77,8 @@ export function saveProfileCache(profiles: Record<string, unknown>): void {
 }
 
 export function getTheme(): "light" | "dark" {
-  try {
-    const theme =
-      localStorage.getItem(`${PREFIX}theme`) ??
-      localStorage.getItem("formstr-sheets-theme");
-    if (theme === "light" || theme === "dark") return theme;
-  } catch {
-    // ignore
-  }
+  const theme = kvGet(`${PREFIX}theme`) ?? kvGet("formstr-sheets-theme");
+  if (theme === "light" || theme === "dark") return theme;
   return typeof window !== "undefined" &&
     window.matchMedia?.("(prefers-color-scheme: dark)").matches
     ? "dark"
@@ -104,12 +86,8 @@ export function getTheme(): "light" | "dark" {
 }
 
 export function setTheme(theme: "light" | "dark"): void {
-  try {
-    localStorage.setItem(`${PREFIX}theme`, theme);
-    localStorage.removeItem("formstr-sheets-theme");
-  } catch {
-    // ignore
-  }
+  kvSet(`${PREFIX}theme`, theme);
+  kvRemove("formstr-sheets-theme");
   document.documentElement.dataset.theme = theme;
   document
     .querySelector('meta[name="theme-color"]')

@@ -12,6 +12,7 @@ import type { WorkbookCell, WorkbookConditionalRule } from "../workbook";
 import { columnName } from "@formstr/sheets-grid";
 import { edgesIn, edgeKey, type Border } from "@formstr/sheets-grid";
 import type { BigSheetStore, TabLayout } from "./bigSheet";
+import type { CsvDialect } from "../xlsxStream/csvStream";
 
 const NS_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 const NS_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -272,6 +273,42 @@ export function conditionalXml(rules: readonly WorkbookConditionalRule[], styles
   return blocks.join("");
 }
 
+/** Text to bytes in the file's own encoding. Windows-1252 has no place for some characters: they become "?". */
+function encoderFor(encoding: CsvDialect["encoding"]): (text: string) => Uint8Array {
+  if (encoding === "utf-16le") {
+    return (text) => {
+      const out = new Uint8Array(text.length * 2);
+      for (let i = 0; i < text.length; i++) {
+        const code = text.charCodeAt(i);
+        out[i * 2] = code & 0xff;
+        out[i * 2 + 1] = code >> 8;
+      }
+      return out;
+    };
+  }
+  if (encoding === "windows-1252") {
+    const decoder = new TextDecoder("windows-1252");
+    const byteOf = new Map<string, number>();
+    for (let byte = 0; byte < 256; byte++) byteOf.set(decoder.decode(new Uint8Array([byte])), byte);
+    return (text) => {
+      const out = new Uint8Array(text.length);
+      let at = 0;
+      for (const char of text) out[at++] = byteOf.get(char) ?? 0x3f;
+      return out.subarray(0, at);
+    };
+  }
+  const encoder = new TextEncoder();
+  return (text) => encoder.encode(text);
+}
+
+/** Excel's own limits: a file past them does not open in Excel, so it is refused before anything is written. */
+export const XLSX_MAX_ROWS = 1_048_576;
+export const XLSX_MAX_COLS = 16_384;
+/** A zip without the ZIP64 extension (fflate writes none) holds parts of at most 4 GB. */
+const ZIP_PART_MAX = 0xffffffff;
+
+export class ExportLimitError extends Error {}
+
 export interface ExportOptions {
   title?: string;
   /** Called after each chunk: parts done of all parts. */
@@ -283,17 +320,53 @@ export interface ExportOptions {
 /** Writes the whole workbook (every tab, read chunk by chunk) as an .xlsx and returns it as a Blob. */
 export async function exportBigSheet(store: BigSheetStore, options: ExportOptions = {}): Promise<Blob> {
   const parts: Uint8Array[] = [];
+  await writeBigSheet(store, (data) => void parts.push(data), options);
+  return new Blob(parts as BlobPart[], { type: MIME });
+}
+
+/**
+ * Writes the whole workbook as an .xlsx into `sink`, a part at a time: what is written is handed over after every
+ * chunk of rows, so memory holds one chunk and the zip's buffers, never the file.
+ */
+export async function writeBigSheet(
+  store: BigSheetStore,
+  sink: (data: Uint8Array) => void | Promise<void>,
+  options: ExportOptions = {},
+): Promise<void> {
+  // A sheet that hasn't finished opening has no tabs yet: never write an empty workbook over a file.
+  if (store.tabs.length === 0) throw new Error("The sheet hasn't finished opening. Nothing was written.");
+  let parts: Uint8Array[] = [];
   let failure: Error | null = null;
+  let written = 0;
   const zip = new Zip((error, data) => {
     if (error) failure = error;
-    else parts.push(data);
+    else {
+      parts.push(data);
+      written += data.byteLength;
+    }
   });
+  const drain = async () => {
+    const ready = parts;
+    parts = [];
+    for (const part of ready) await sink(part);
+  };
   const encoder = new TextEncoder();
   const files: { name: string; push: (text: string, final?: boolean) => void }[] = [];
   const open = (name: string) => {
     const file = new ZipDeflate(name, { level: 4 });
     zip.add(file);
-    const entry = { name, push: (text: string, final = false) => file.push(encoder.encode(text), final) };
+    let size = 0;
+    const entry = {
+      name,
+      push: (text: string, final = false) => {
+        const bytes = encoder.encode(text);
+        size += bytes.byteLength;
+        if (size > ZIP_PART_MAX || written > ZIP_PART_MAX) {
+          throw new ExportLimitError("This sheet is too big for one .xlsx file (over 4 GB of sheet data). Save it as .csv instead.");
+        }
+        file.push(bytes, final);
+      },
+    };
     files.push(entry);
     return entry;
   };
@@ -338,6 +411,14 @@ export async function exportBigSheet(store: BigSheetStore, options: ExportOption
     sheet.push("<sheetData>");
 
     const writeRow = (row: number, cells: [number, WorkbookCell | undefined, number][]) => {
+      if (row >= XLSX_MAX_ROWS) {
+        throw new ExportLimitError(
+          `'${info.name}' has rows past ${XLSX_MAX_ROWS.toLocaleString()}, the most an .xlsx file can hold. Save it as .csv to keep every row.`,
+        );
+      }
+      if (cells.some(([col]) => col >= XLSX_MAX_COLS)) {
+        throw new ExportLimitError(`'${info.name}' has columns past XFD, the most an .xlsx file can hold.`);
+      }
       const attrs = `${heights[row] ? ` ht="${(heights[row] * 0.75).toFixed(2)}" customHeight="1"` : ""}${hiddenRows.has(row) ? ' hidden="1"' : ""}`;
       const xml = cells
         .sort((a, b) => a[0] - b[0])
@@ -417,6 +498,7 @@ export async function exportBigSheet(store: BigSheetStore, options: ExportOption
         );
       }
       options.onProgress?.(++done, total);
+      await drain();
       await new Promise((resolve) => setTimeout(resolve, 0));
     }
     sheet.push("</sheetData>");
@@ -465,5 +547,61 @@ export async function exportBigSheet(store: BigSheetStore, options: ExportOption
   zip.end();
   if (failure) throw failure;
   void strToU8;
-  return new Blob(parts as BlobPart[], { type: MIME });
+  await drain();
+}
+
+/**
+ * Writes one tab as CSV into `sink`, a chunk of rows at a time. Values are written as shown (like Excel's own
+ * "CSV" save). Rows end in CRLF (RFC 4180, and what Excel writes).
+ */
+export async function writeBigCsv(
+  store: BigSheetStore,
+  tab: number,
+  sink: (data: Uint8Array) => void | Promise<void>,
+  options: Pick<ExportOptions, "onProgress" | "cancelled"> & {
+    display: (cell: WorkbookCell) => string;
+    /** How the file was written when it was opened (default: UTF-8, no byte-order mark, commas). */
+    dialect?: CsvDialect;
+  },
+): Promise<void> {
+  const info = store.tabs[tab];
+  if (!info) throw new Error("There is no sheet to save.");
+  const dialect: CsvDialect = options.dialect ?? { encoding: "utf-8", bom: false, separator: "," };
+  const encode = encoderFor(dialect.encoding);
+  const separator = dialect.separator;
+  const special = new RegExp(`["\r\n${separator === "\t" ? "\\t" : separator}]`);
+  const quote = (text: string) => (special.test(text) ? `"${text.replace(/"/g, '""')}"` : text);
+  if (dialect.bom) await sink(encode("\uFEFF"));
+  let nextRow = 0;
+  const total = Math.max(1, info.chunks.length);
+  for (let c = 0; c < info.chunks.length; c++) {
+    if (options.cancelled?.()) throw new Error("cancelled");
+    await store.load(tab, c);
+    const byRow = new Map<number, Map<number, string>>();
+    for (const [row, col, cell] of store.cellsOfChunk(tab, c)) {
+      const text = options.display(cell);
+      if (text === "") continue;
+      let line = byRow.get(row);
+      if (!line) byRow.set(row, (line = new Map()));
+      line.set(col, text);
+    }
+    const lines: string[] = [];
+    for (const row of [...byRow.keys()].sort((a, b) => a - b)) {
+      // Empty rows between filled ones stay, so row numbers line up with the sheet.
+      while (nextRow < row) {
+        lines.push("");
+        nextRow++;
+      }
+      const line = byRow.get(row) as Map<number, string>;
+      const width = Math.max(...line.keys()) + 1;
+      const fields: string[] = [];
+      for (let col = 0; col < width; col++) fields.push(quote(line.get(col) ?? ""));
+      lines.push(fields.join(separator));
+      nextRow = row + 1;
+    }
+    const newline = dialect.newline ?? "\r\n";
+    if (lines.length > 0) await sink(encode(lines.map((line) => line + newline).join("")));
+    options.onProgress?.(c + 1, total);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
 }

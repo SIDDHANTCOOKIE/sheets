@@ -1972,6 +1972,19 @@ pre {
   background: var(--amber-soft);
 }
 
+.sheet-card-file {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 650;
+  color: var(--ink-2, var(--ink));
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+}
+
 .sheet-card-new {
   align-items: center;
   justify-content: center;
@@ -3577,6 +3590,23 @@ pre {
 .server-add input {
   flex: 1;
   min-width: 0;
+}
+
+.server-add select {
+  flex: 1;
+  min-width: 0;
+  height: 40px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--ink);
+  outline: none;
+}
+
+.server-add select:focus {
+  border-color: color-mix(in srgb, var(--ember) 58%, var(--line));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ember) 12%, transparent);
 }
 
 .server-note {

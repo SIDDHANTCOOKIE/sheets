@@ -10,23 +10,28 @@ import { cx } from "../lib/utils";
 import { parseSpreadsheetFile } from "../lib/xlsx";
 import { isStreamImportSupported } from "../lib/xlsxStream/client";
 import { STREAM_IMPORT_MIN_BYTES } from "../lib/v2/streamImport";
+import { isDesktopApp, pickSpreadsheetFile, wholeFile } from "../lib/platform";
+import type { ByteSource } from "../lib/xlsxStream/protocol";
 
 /** Above this the in-memory importer may exhaust the browser tab's memory (5 MB was fine, 40 MB hung). */
 const LARGE_IMPORT_BYTES = 20 * 1024 * 1024;
 
 /** Big .xlsx files are read in a worker and uploaded chunk by chunk instead of loaded whole. */
-function shouldStream(file: File): boolean {
-  return /\.xlsx$/i.test(file.name) && file.size > STREAM_IMPORT_MIN_BYTES && isStreamImportSupported();
+function shouldStream(file: { name: string; size: number }): boolean {
+  return /\.(xlsx|csv)$/i.test(file.name) && file.size > STREAM_IMPORT_MIN_BYTES && isStreamImportSupported();
 }
 
 export function NewSheetDialog({
   open,
   onClose,
   initialTemplate = "blank",
+  openedFile = null,
 }: {
   open: boolean;
   onClose: () => void;
   initialTemplate?: string;
+  /** A spreadsheet opened from outside the app (desktop: double-click, Open with, drop): imported right away. */
+  openedFile?: File | null;
 }) {
   const library = useLibrary();
   const navigate = useNavigate();
@@ -49,6 +54,36 @@ export function NewSheetDialog({
     setError("");
   }, [initialTemplate, open]);
 
+  // A file opened from the system is imported as soon as the dialog shows it (once per file).
+  const importedRef = useRef<File | null>(null);
+  useEffect(() => {
+    if (!open || !openedFile || importedRef.current === openedFile) return;
+    importedRef.current = openedFile;
+    void importFile(openedFile);
+    // importFile is recreated each render; the file is what matters.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, openedFile]);
+
+  /** The desktop app asks with a native Open dialog; the website and phones use the file input. */
+  const chooseFile = async () => {
+    // Synchronously on the website: Safari only opens a file picker clicked within the user's own click.
+    if (!isDesktopApp()) {
+      fileRef.current?.click();
+      return;
+    }
+    try {
+      const picked = await pickSpreadsheetFile();
+      if (picked) {
+        // A big file is read from disk in pieces, never whole.
+        if (picked.file) await importFile(picked.file);
+        else if (shouldStream(picked)) await importBig(picked.source);
+        else await importFile(await wholeFile(picked));
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Couldn't open that file.");
+    }
+  };
+
   const selected = TEMPLATES.find((template) => template.id === templateId) ?? TEMPLATES[0];
   const finalTitle = title.trim() || (titleTouched ? "Untitled spreadsheet" : selected.name);
 
@@ -67,7 +102,7 @@ export function NewSheetDialog({
     }
   };
 
-  const importBig = async (file: File) => {
+  const importBig = async (file: File | ByteSource) => {
     setBusy("import");
     setError("");
     setImportStage(`Reading ${(file.size / 1024 / 1024).toFixed(0)} MB…`);
@@ -149,7 +184,7 @@ Try anyway?`,
             type="button"
             className="btn btn-ghost"
             disabled={!!busy}
-            onClick={() => fileRef.current?.click()}
+            onClick={() => void chooseFile()}
           >
             {busy === "import" ? <Loader2 size={15} className="spin" /> : <Upload size={15} />}
             {busy === "import" && importStage ? importStage : "Import file"}

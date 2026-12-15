@@ -152,6 +152,18 @@ export interface UploadedBlob {
 }
 
 /** Only https servers (or http for localhost development) are ever contacted. */
+/**
+ * Blossom servers offered in the "Add a server" dropdown, in this order. `note` is shown after the name.
+ * Only suggestions: nothing is added to a user's list until they pick one and save.
+ */
+export const SUGGESTED_BLOSSOM_SERVERS: readonly { url: string; note?: string }[] = [
+  { url: "https://nostr.download" },
+  { url: "https://blossom.formstr.app", note: "paid" },
+  { url: "https://blossom.primal.net" },
+  { url: "https://blossom.data.haus" },
+  { url: "https://blossom.oxtr.dev" },
+];
+
 export function sanitizeServers(servers: readonly string[]): string[] {
   const out: string[] = [];
   for (const raw of servers) {

@@ -11,13 +11,29 @@ export const CREDIT_WINDOW = 4;
 
 export interface StartOptions {
   maxChunkBytes: number;
+  /** What the file is (default xlsx). */
+  format?: "xlsx" | "csv";
   stringBudgetBytes?: number;
   headRawBytes?: number;
   rawCap?: number;
+  /** Send head previews, so the first rows can be shown before the file is read. */
+  preview?: boolean;
+}
+
+/**
+ * A file read in pieces on request instead of handed over whole: the desktop app's files on disk, which can be far
+ * bigger than memory. The worker asks for byte ranges ("read"); the main thread answers ("range").
+ */
+export interface ByteSource {
+  size: number;
+  name: string;
+  read(start: number, end: number): Promise<ArrayBuffer>;
 }
 
 export type MainToWorker =
-  | { t: "start"; file: Blob; options: StartOptions }
+  | { t: "start"; file: Blob | { remote: { size: number; name: string } }; options: StartOptions }
+  | { t: "range"; id: number; bytes: ArrayBuffer }
+  | { t: "rangeError"; id: number; message: string }
   | { t: "credit"; n: number }
   /** A smaller upload limit was learned; later cuts use it. */
   | { t: "limit"; maxChunkBytes: number }
@@ -27,6 +43,7 @@ export type MainToWorker =
 export type WireChunk = Omit<EmittedChunk, "frame"> & { frame: ArrayBuffer };
 
 export type WorkerToMain =
+  | { t: "read"; id: number; start: number; end: number }
   | { t: "chunk"; chunk: WireChunk }
   | { t: "tabDone"; summary: TabSummary }
   | { t: "progress"; progress: ReadProgress }

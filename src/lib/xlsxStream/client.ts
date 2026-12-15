@@ -1,7 +1,7 @@
 // Main-thread side of the streaming import: starts the worker, passes chunks to the caller and
 // returns credits when the caller is done with them.
 import { ImportError } from "./errors";
-import type { MainToWorker, StartOptions, WireChunk, WorkerToMain } from "./protocol";
+import type { ByteSource, MainToWorker, StartOptions, WireChunk, WorkerToMain } from "./protocol";
 import type { EmittedChunk, ImportSummary, ReadProgress, TabSummary } from "./runImport";
 
 export interface ImportHandlers {
@@ -58,7 +58,7 @@ function defaultWorker(): WorkerLike {
 
 const toChunk = (wire: WireChunk): EmittedChunk => ({ ...wire, frame: new Uint8Array(wire.frame) });
 
-export function importXlsxStreaming(file: Blob, handlers: ImportHandlers, options: ImportClientOptions): ImportHandle {
+export function importXlsxStreaming(file: Blob | ByteSource, handlers: ImportHandlers, options: ImportClientOptions): ImportHandle {
   const worker = (options.createWorker ?? defaultWorker)();
   let settled = false;
   let reject: (error: Error) => void = () => {};
@@ -83,6 +83,20 @@ export function importXlsxStreaming(file: Blob, handlers: ImportHandlers, option
   worker.onmessage = (event) => {
     const message = event.data;
     switch (message.t) {
+      case "read": {
+        // The worker reads a file on disk through here, a piece at a time.
+        const source = file as ByteSource;
+        const { id, start, end } = message;
+        source.read(start, end).then(
+          (bytes) => {
+            if (!settled) worker.postMessage({ t: "range", id, bytes }, [bytes]);
+          },
+          (error) => {
+            if (!settled) worker.postMessage({ t: "rangeError", id, message: error instanceof Error ? error.message : String(error) });
+          },
+        );
+        return;
+      }
       case "chunk": {
         const work = Promise.resolve()
           .then(() => handlers.onChunk(toChunk(message.chunk)))
@@ -119,7 +133,8 @@ export function importXlsxStreaming(file: Blob, handlers: ImportHandlers, option
 
   const { createWorker: _createWorker, ...start } = options;
   void _createWorker;
-  worker.postMessage({ t: "start", file, options: start });
+  const handed = file instanceof Blob ? file : { remote: { size: file.size, name: file.name } };
+  worker.postMessage({ t: "start", file: handed, options: start });
 
   return {
     promise,

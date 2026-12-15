@@ -5,6 +5,7 @@ import {
   Copy,
   Download,
   FileSpreadsheet,
+  FolderOpen,
   Grid2X2,
   HardDrive,
   Info,
@@ -26,6 +27,8 @@ import { Avatar } from "./Avatar";
 import { Menu, MenuItem, MenuSeparator } from "./Menu";
 import { Dialog } from "./Dialog";
 import { NewSheetDialog } from "./NewSheetDialog";
+import { fileStat, isDesktopApp, onOpenedFile, pickSpreadsheetFile, reopenFile, revealFile, type OpenedFile } from "../lib/platform";
+import { folderCopyOf } from "../lib/storage/sheetsFolder";
 import { StorageServersDialog } from "./StorageServersDialog";
 import { FileInfoDialog } from "./FileInfoDialog";
 import { useAuth } from "../providers/AuthProvider";
@@ -33,6 +36,7 @@ import { useLibrary } from "../providers/LibraryProvider";
 import { useProfiles } from "../providers/ProfileProvider";
 import { useToast } from "../providers/ToastProvider";
 import { getTheme, setTheme } from "../lib/local";
+import { kvGet, kvSet } from "../lib/storage/kv";
 import { downloadText, formatBytes, formatRelativeTime, shortNpub } from "../lib/utils";
 import { sheetPath } from "../lib/routes";
 import type { LibraryEntry, SheetDocument } from "../lib/types";
@@ -68,7 +72,8 @@ function SheetPreview({ color, seed }: { color: string; seed: string }) {
   );
 }
 
-export function Dashboard() {
+/** `loginOpen`: the sign-in dialog is still up (a new account's recovery-key step); prompts wait for it. */
+export function Dashboard({ loginOpen = false }: { loginOpen?: boolean }) {
   const auth = useAuth();
   const library = useLibrary();
   const profiles = useProfiles();
@@ -78,7 +83,10 @@ export function Dashboard() {
   const [sort, setSort] = useState<Sort>("recent");
   const [search, setSearch] = useState("");
   const [newOpen, setNewOpen] = useState(false);
+  const desktop = isDesktopApp();
   const [storageOpen, setStorageOpen] = useState(false);
+  const [storageWelcome, setStorageWelcome] = useState(false);
+  const [needsServer, setNeedsServer] = useState(false);
   const [info, setInfo] = useState<{ doc: SheetDocument; savedAt: number } | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<LibraryEntry | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -88,6 +96,71 @@ export function Dashboard() {
   const userPubkey = auth.pubkey ?? "";
   const profile = profiles.profiles.get(userPubkey);
   const displayName = profile?.displayName || profile?.name || shortNpub(userPubkey);
+
+  // After sign-in, an account with no storage server is asked to pick one, once per account on this device.
+  useEffect(() => {
+    if (!userPubkey) return;
+    const key = `formstr-sheets:storage-prompted:${userPubkey}`;
+    if (kvGet(key)) return;
+    let stopped = false;
+    void library.refreshBlossomServers().then((list) => {
+      // Offline, an empty answer only means the relays couldn't be reached: ask next time instead.
+      if (stopped || list.length > 0 || !navigator.onLine) return;
+      setNeedsServer(true);
+    });
+    return () => {
+      stopped = true;
+    };
+    // Once per signed-in account.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [userPubkey]);
+
+  useEffect(() => {
+    if (!needsServer || loginOpen) return;
+    setNeedsServer(false);
+    kvSet(`formstr-sheets:storage-prompted:${userPubkey}`, "1");
+    setStorageWelcome(true);
+    setStorageOpen(true);
+  }, [needsServer, loginOpen, userPubkey]);
+
+  /** Desktop: a spreadsheet on disk opens to be edited in place, like in Excel. */
+  const openLocal = async (opened: OpenedFile) => {
+    try {
+      const entry = await library.openLocalFile(opened);
+      navigate(sheetPath(entry));
+    } catch (err) {
+      toast(err instanceof Error ? err.message : "Couldn't open that file.", "error");
+    }
+  };
+  const openLocalRef = useRef(openLocal);
+  openLocalRef.current = openLocal;
+
+  const openFileDialog = async () => {
+    try {
+      const picked = await pickSpreadsheetFile();
+      if (picked) await openLocalRef.current(picked);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : "Couldn't open that file.", "error");
+    }
+  };
+
+  // Desktop: a spreadsheet opened from the system (double-click, Open with, dropped on the window).
+  useEffect(() => onOpenedFile((opened) => void openLocalRef.current(opened)), []);
+
+  // Desktop: Ctrl+O (Cmd+O) opens a file.
+  useEffect(() => {
+    if (!desktop) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === "o") {
+        event.preventDefault();
+        void openFileDialog();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+    // openFileDialog only reads refs.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [desktop]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -130,7 +203,27 @@ export function Dashboard() {
   }, [filter, library.entries, profiles.profiles, search, sort]);
 
   const openEntry = (entry: LibraryEntry) => {
-    navigate(sheetPath(entry));
+    if (!entry.file) {
+      navigate(sheetPath(entry));
+      return;
+    }
+    // A file on disk is read again only if it changed since it was last opened or saved here.
+    const file = entry.file;
+    void fileStat(file.path)
+      .then(async (stat) => {
+        if (!stat) {
+          toast(`${file.path} was moved or deleted. Its last version here is still in your list.`, "error");
+          navigate(sheetPath(entry));
+          return;
+        }
+        if (stat.size === file.size && stat.modified === file.modified) {
+          navigate(sheetPath(entry));
+          return;
+        }
+        const opened = await reopenFile(file.path);
+        if (opened) await openLocalRef.current(opened);
+      })
+      .catch((err) => toast(err instanceof Error ? err.message : "Couldn't open that file.", "error"));
   };
 
   // Loads the sheet's latest version (from this device or the network) so it can be measured.
@@ -191,6 +284,16 @@ export function Dashboard() {
           <button type="button" className="btn btn-primary sidebar-new" onClick={() => setNewOpen(true)}>
             <Plus size={17} /> New sheet
           </button>
+          {desktop && (
+            <button
+              type="button"
+              className="btn btn-outline sidebar-new"
+              title="Open a spreadsheet on this computer (Ctrl+O)"
+              onClick={() => void openFileDialog()}
+            >
+              <FolderOpen size={17} /> Open file
+            </button>
+          )}
           <nav className="sidebar-nav">
             <button
               type="button"
@@ -305,6 +408,7 @@ export function Dashboard() {
                   icon={<HardDrive size={15} />}
                   label="Storage servers"
                   onClick={() => {
+                    setStorageWelcome(false);
                     setStorageOpen(true);
                     close();
                   }}
@@ -507,6 +611,17 @@ export function Dashboard() {
                                   }}
                                 />
                               )}
+                              {desktop && (entry.file || folderCopyOf(entry.coordinate)) && (
+                                <MenuItem
+                                  icon={<FolderOpen size={15} />}
+                                  label="Show in folder"
+                                  onClick={() => {
+                                    close();
+                                    const path = entry.file?.path ?? folderCopyOf(entry.coordinate)?.path;
+                                    if (path) void revealFile(path).catch(() => toast("That file isn't there any more.", "error"));
+                                  }}
+                                />
+                              )}
                               <MenuItem
                                 icon={<Info size={15} />}
                                 label="File info"
@@ -518,7 +633,7 @@ export function Dashboard() {
                               <MenuSeparator />
                               <MenuItem
                                 icon={<Trash2 size={15} />}
-                                label={entry.role === "owner" ? "Delete sheet" : "Remove from my sheets"}
+                                label={entry.file ? "Remove from list" : entry.role === "owner" ? "Delete sheet" : "Remove from my sheets"}
                                 danger
                                 onClick={() => {
                                   close();
@@ -534,11 +649,15 @@ export function Dashboard() {
                       <span className={`role-chip role-${entry.role}`}>
                         {entry.role === "owner" ? "Owner" : entry.role === "editor" ? "Editor" : "Viewer"}
                       </span>
-                      {entry.draft && (
+                      {entry.file ? (
+                        <span className="sheet-card-file" title={entry.file.path}>
+                          <HardDrive size={12} /> On this computer
+                        </span>
+                      ) : entry.draft ? (
                         <span className="sheet-card-draft" title="Only on this device until you save it">
                           Not saved yet
                         </span>
-                      )}
+                      ) : null}
                       {entry.storedBytes ? (
                         <span className="sheet-card-size" title="Encrypted size in storage">
                           {formatBytes(entry.storedBytes)}
@@ -577,8 +696,11 @@ export function Dashboard() {
         </footer>
       </main>
 
-      <NewSheetDialog open={newOpen} onClose={() => setNewOpen(false)} />
-      <StorageServersDialog open={storageOpen} onClose={() => setStorageOpen(false)} />
+      <NewSheetDialog
+        open={newOpen}
+        onClose={() => setNewOpen(false)}
+      />
+      <StorageServersDialog open={storageOpen} welcome={storageWelcome} onClose={() => setStorageOpen(false)} />
       <FileInfoDialog
         open={info !== null}
         onClose={() => setInfo(null)}
@@ -589,9 +711,17 @@ export function Dashboard() {
       <Dialog
         open={!!deleteTarget}
         onClose={() => (deleting ? undefined : setDeleteTarget(null))}
-        title={deleteTarget?.role === "owner" ? "Delete this spreadsheet?" : "Remove from your sheets?"}
+        title={
+          deleteTarget?.file
+            ? "Remove this file from the list?"
+            : deleteTarget?.role === "owner"
+              ? "Delete this spreadsheet?"
+              : "Remove from your sheets?"
+        }
         subtitle={
-          deleteTarget?.draft
+          deleteTarget?.file
+            ? `The file itself stays on your computer: ${deleteTarget.file.path}`
+            : deleteTarget?.draft
             ? "It was never saved, so it only exists on this device."
             : deleteTarget?.role === "owner"
               ? "It is removed from your storage servers and relays. Anyone you shared it with may still have a copy."
@@ -605,7 +735,7 @@ export function Dashboard() {
             </button>
             <button type="button" className="btn btn-danger" disabled={deleting} onClick={confirmDelete}>
               {deleting ? <Loader2 size={15} className="spin" /> : <Trash2 size={15} />}
-              {deleteTarget?.role === "owner" ? "Delete" : "Remove"}
+              {deleteTarget?.role === "owner" && !deleteTarget.file ? "Delete" : "Remove"}
             </button>
           </div>
         }

@@ -24,6 +24,8 @@ import {
 
 /** Raw (estimated JSON) size of the rows held back for the head chunk. */
 export const HEAD_RAW_BYTES = 2 * 1024 * 1024;
+/** Raw bytes of head rows after which a first preview is sent (the head itself takes a while to fill). */
+export const EARLY_PREVIEW_RAW_BYTES = 128 * 1024;
 /** Most raw (estimated JSON) bytes of rows kept in memory before a chunk is cut. */
 export const RAW_CAP_BYTES = 24 * 1024 * 1024;
 
@@ -45,6 +47,13 @@ export interface StreamedChunk {
   /** FSB2 frame. */
   frame: Uint8Array;
   hash: string;
+  /**
+   * A stand-in for the head, sent as soon as the head is full (the real head comes last, when the layout is known),
+   * so a reader can show the first rows while the rest is read. Not part of the sheet: it is never in the manifest.
+   */
+  preview?: true;
+  /** Preview only: columns its rows use. */
+  cols?: number;
 }
 
 /** A StreamedChunk without its bytes, for manifests. */
@@ -55,6 +64,8 @@ export interface ChunkStreamOptions {
   max: number | (() => number);
   headRawBytes?: number;
   rawCap?: number;
+  /** Send a preview of the head as soon as it is full (see StreamedChunk.preview). */
+  preview?: boolean;
   /** Receives each chunk; the writer waits for it (back-pressure). */
   onChunk(chunk: StreamedChunk): Promise<void>;
 }
@@ -100,6 +111,7 @@ export class ChunkStreamWriter {
   private emittedTail = false;
   private infos: StreamedChunkInfo[] = [];
   private finished = false;
+  private earlyPreview = false;
 
   constructor(options: ChunkStreamOptions) {
     this.options = options;
@@ -131,9 +143,14 @@ export class ChunkStreamWriter {
       if (this.head.length === 0 || this.headBytes + group.bytes <= this.headRaw) {
         this.head.push(group);
         this.headBytes += group.bytes;
+        // The first screenful or so goes out at once, before the head is full.
+        if (this.options.preview && !this.earlyPreview && this.headBytes >= EARLY_PREVIEW_RAW_BYTES) {
+          this.earlyPreview = true;
+          await this.sendPreview(input.row + 1);
+        }
         return;
       }
-      await this.freezeHead();
+      await this.freezeHead(group.row);
     }
     if (this.pending.length > 0 && this.pendingBytes + group.bytes > this.cutTarget()) await this.flush(group.row);
     if (this.tailStart === null) this.tailStart = group.row;
@@ -161,12 +178,37 @@ export class ChunkStreamWriter {
   }
 
   /** Learns the compression ratio from the head rows, so the first real cut is already close. */
-  private async freezeHead(): Promise<void> {
+  private async freezeHead(nextRow: number): Promise<void> {
     this.headFrozen = true;
     const rows = this.head;
     const raw = rows.reduce((sum, group) => sum + group.bytes, 0);
     const probe = await encodeRows(rows, 0, rows.length, 0, undefined, idsEnding(rows[rows.length - 1].row + 1));
     if (probe.frame.length > 0) this.ratio = clampRatio(raw / probe.frame.length);
+    if (this.options.preview) await this.sendPreview(nextRow);
+  }
+
+  /** The head rows so far, up to `nextRow`, with the size they show (the real layout comes at the end). */
+  private async sendPreview(nextRow: number): Promise<void> {
+    const rows = this.head;
+    let cols = 0;
+    let cells = 0;
+    for (const group of rows) {
+      cells += group.cells.length;
+      for (const { col } of group.cells) if (col >= cols) cols = col + 1;
+    }
+    const preview = await encodeRows(rows, 0, rows.length, 0, { rowCount: nextRow, colCount: cols }, idsEnding(nextRow));
+    await this.options.onChunk({
+      id: randomId(8),
+      seq: -1,
+      isHead: true,
+      rowStart: 0,
+      rowCount: nextRow,
+      cells,
+      frame: preview.frame,
+      hash: preview.hash,
+      preview: true,
+      cols,
+    });
   }
 
   private async flush(nextRowStart: number): Promise<void> {

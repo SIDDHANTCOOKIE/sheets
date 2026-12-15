@@ -63,7 +63,7 @@ function AppRoutes() {
   } else {
     content = (
       <Routes>
-        <Route path="/" element={<Dashboard />} />
+        <Route path="/" element={<Dashboard loginOpen={loginOpen} />} />
         <Route path="/s/:naddr" element={<Editor />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>

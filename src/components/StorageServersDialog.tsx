@@ -3,20 +3,33 @@ import { HardDrive, Loader2, Plus, X } from "lucide-react";
 import { Dialog } from "./Dialog";
 import { useLibrary } from "../providers/LibraryProvider";
 import { useToast } from "../providers/ToastProvider";
-import { sanitizeServers } from "../lib/v2/blossom";
+import { SUGGESTED_BLOSSOM_SERVERS, sanitizeServers } from "../lib/v2/blossom";
+
+const OTHER = "other";
 
 /**
  * Where sheets are stored. The list is the user's Blossom server list (a Nostr
  * kind 10063 event), shared with other Nostr apps such as Formstr Drive. Which servers
  * are ticked is kept on this device and on the account (NIP-78). Every ticked server gets every upload (replication).
  */
-export function StorageServersDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
+export function StorageServersDialog({
+  open,
+  onClose,
+  welcome = false,
+}: {
+  open: boolean;
+  onClose: () => void;
+  /** Shown once after sign-in to an account with no servers yet: asks the user to pick one. */
+  welcome?: boolean;
+}) {
   const library = useLibrary();
   const { toast } = useToast();
   const [loaded, setLoaded] = useState<string[] | null>(null);
   const [servers, setServers] = useState<string[]>([]);
   const [unticked, setUnticked] = useState<string[]>([]);
   const [draft, setDraft] = useState("");
+  /** The dropdown: "" (nothing picked), a suggested server, or OTHER to type an address. */
+  const [choice, setChoice] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
 
@@ -25,6 +38,7 @@ export function StorageServersDialog({ open, onClose }: { open: boolean; onClose
     let cancelled = false;
     setLoaded(null);
     setDraft("");
+    setChoice("");
     setError("");
     setUnticked(library.uploadPrefs.off);
     library
@@ -48,9 +62,12 @@ export function StorageServersDialog({ open, onClose }: { open: boolean; onClose
   }, [open]);
 
   const ticked = servers.filter((url) => !unticked.includes(url));
+  const suggestions = SUGGESTED_BLOSSOM_SERVERS.filter(({ url }) => !servers.includes(url));
+  /** The address the add row holds right now: the picked suggestion, or what was typed. */
+  const picked = choice === OTHER ? draft.trim() : choice;
 
   const add = () => {
-    const [clean] = sanitizeServers([draft.trim()]);
+    const [clean] = sanitizeServers([picked]);
     if (!clean) {
       setError("Enter a server address that starts with https://");
       return;
@@ -59,14 +76,15 @@ export function StorageServersDialog({ open, onClose }: { open: boolean; onClose
     if (!servers.includes(clean)) setServers([...servers, clean]);
     setUnticked(unticked.filter((url) => url !== clean));
     setDraft("");
+    setChoice("");
   };
 
   const toggle = (url: string) =>
     setUnticked(unticked.includes(url) ? unticked.filter((item) => item !== url) : [...unticked, url]);
 
   const save = async () => {
-    // A pending, valid address in the box counts as added.
-    const pending = sanitizeServers([draft.trim()])[0];
+    // A pending, valid address in the add row (picked or typed) counts as added.
+    const pending = sanitizeServers([picked])[0];
     const next = pending && !servers.includes(pending) ? [...servers, pending] : servers;
     const before = loaded ?? [];
     const removed = before.filter((url) => !next.includes(url));
@@ -91,15 +109,19 @@ export function StorageServersDialog({ open, onClose }: { open: boolean; onClose
     <Dialog
       open={open}
       onClose={saving ? () => {} : onClose}
-      title="Storage servers"
-      subtitle="Spreadsheets are encrypted and stored on Blossom servers you choose."
+      title={welcome ? "Choose where to store your sheets" : "Storage servers"}
+      subtitle={
+        welcome
+          ? "Your account has no storage server yet. Sheets are encrypted, then saved to the Blossom servers you pick here."
+          : "Spreadsheets are encrypted and stored on Blossom servers you choose."
+      }
       size="md"
       footer={
         <div className="dialog-footer-row">
           <span />
           <div className="dialog-footer-actions">
             <button type="button" className="btn btn-ghost" disabled={saving} onClick={onClose}>
-              Cancel
+              {welcome ? "Later" : "Cancel"}
             </button>
             <button type="button" className="btn btn-primary" disabled={saving || loaded === null} onClick={save}>
               {saving ? <Loader2 size={16} className="spin" /> : <HardDrive size={16} />}
@@ -117,7 +139,7 @@ export function StorageServersDialog({ open, onClose }: { open: boolean; onClose
               <Loader2 size={14} className="spin" /> Looking up your server list…
             </div>
           ) : servers.length === 0 ? (
-            <div className="server-empty">No servers yet. Add one below to save sheets.</div>
+            <div className="server-empty">No servers yet. Pick one below to save sheets.</div>
           ) : (
             <ul className="server-list">
               {servers.map((url) => (
@@ -156,25 +178,55 @@ export function StorageServersDialog({ open, onClose }: { open: boolean; onClose
           </div>
         )}
 
-        <label className="field">
-          <span className="field-label">Add a server</span>
+        <div className="field">
+          <label className="field-label" htmlFor="server-choice">
+            Add a server
+          </label>
           <div className="server-add">
-            <input
-              value={draft}
-              placeholder="https://blossom.example.com"
-              onChange={(event) => setDraft(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Enter") {
-                  event.preventDefault();
-                  add();
-                }
+            <select
+              id="server-choice"
+              value={choice}
+              onChange={(event) => {
+                setChoice(event.target.value);
+                setError("");
               }}
-            />
-            <button type="button" className="btn btn-outline" onClick={add} disabled={!draft.trim()}>
-              <Plus size={15} /> Add
-            </button>
+            >
+              <option value="">Choose a server…</option>
+              {suggestions.map(({ url, note }) => (
+                <option key={url} value={url}>
+                  {new URL(url).host}
+                  {note ? ` (${note})` : ""}
+                </option>
+              ))}
+              <option value={OTHER}>Another server…</option>
+            </select>
+            {choice !== OTHER && (
+              <button type="button" className="btn btn-outline" onClick={add} disabled={!choice}>
+                <Plus size={15} /> Add
+              </button>
+            )}
           </div>
-        </label>
+          {choice === OTHER && (
+            <div className="server-add">
+              <input
+                autoFocus
+                value={draft}
+                placeholder="https://blossom.example.com"
+                aria-label="Server address"
+                onChange={(event) => setDraft(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    add();
+                  }
+                }}
+              />
+              <button type="button" className="btn btn-outline" onClick={add} disabled={!draft.trim()}>
+                <Plus size={15} /> Add
+              </button>
+            </div>
+          )}
+        </div>
 
         <p className="server-note">
           The list is saved to your Nostr profile and shared with other apps that use Blossom; changing it asks your

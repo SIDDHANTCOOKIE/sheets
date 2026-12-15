@@ -34,14 +34,76 @@ export function inflate(bytes: Uint8Array): Promise<Uint8Array> {
  * regardless of the order properties were inserted in. The frame's hash is how we
  * tell an unchanged tab from a changed one, so it must follow content, not key order.
  */
-export function canonicalJson(value: unknown): string {
-  return JSON.stringify(value, (_key, item: unknown) => {
-    if (item && typeof item === "object" && !Array.isArray(item)) {
-      const source = item as Record<string, unknown>;
-      return Object.fromEntries(Object.keys(source).sort().map((key) => [key, source[key]]));
+/** Is this key an array index, which JSON.stringify writes first, in numeric order, whatever the insertion order? */
+const isIndex = (key: string) => /^(0|[1-9]\d{0,9})$/.test(key) && Number(key) < 4294967295;
+
+/** Appends `value` as canonical JSON to `out`; returns false (appending nothing) for what JSON leaves out. */
+function canonical(value: unknown, out: string[], key = ""): boolean {
+  switch (typeof value) {
+    case "string":
+      out.push(JSON.stringify(value));
+      return true;
+    case "number":
+      out.push(Number.isFinite(value) ? String(value) : "null");
+      return true;
+    case "boolean":
+      out.push(value ? "true" : "false");
+      return true;
+    case "object": {
+      if (value === null) {
+        out.push("null");
+        return true;
+      }
+      const toJson = (value as { toJSON?: () => unknown }).toJSON;
+      if (typeof toJson === "function") return canonical((toJson as (key: string) => unknown).call(value, key), out, key);
+      if (Array.isArray(value)) {
+        out.push("[");
+        for (let i = 0; i < value.length; i++) {
+          if (i) out.push(",");
+          if (!canonical(value[i], out, String(i))) out.push("null");
+        }
+        out.push("]");
+        return true;
+      }
+      const source = value as Record<string, unknown>;
+      let keys = Object.keys(source);
+      let sorted = true;
+      for (let i = 1; i < keys.length; i++) {
+        if (keys[i - 1] > keys[i]) {
+          sorted = false;
+          break;
+        }
+      }
+      if (!sorted) {
+        // Sorted, with array-index keys first in numeric order (as JSON.stringify writes any object).
+        const indexes: string[] = [];
+        const names: string[] = [];
+        for (const key of keys) (isIndex(key) ? indexes : names).push(key);
+        indexes.sort((a, b) => Number(a) - Number(b));
+        keys = indexes.concat(names.sort());
+      }
+      out.push("{");
+      let first = true;
+      for (const key of keys) {
+        const mark = out.length;
+        out.push(first ? "" : ",", JSON.stringify(key), ":");
+        if (canonical(source[key], out, key)) first = false;
+        else out.length = mark;
+      }
+      out.push("}");
+      return true;
     }
-    return item;
-  });
+    default:
+      // undefined, functions and symbols are left out, as JSON.stringify leaves them out.
+      if (typeof value === "bigint") throw new TypeError("Do not know how to serialize a BigInt");
+      return false;
+  }
+}
+
+/** JSON with every object's keys sorted, so equal content always gives equal bytes (and equal hashes). */
+export function canonicalJson(value: unknown): string {
+  const out: string[] = [];
+  return canonical(value, out) ? out.join("") : (undefined as unknown as string);
 }
 
 export async function frame(json: unknown, type = FSB2_TYPE_CHUNK): Promise<Uint8Array> {

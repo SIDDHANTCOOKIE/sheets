@@ -2,6 +2,7 @@
 import { ImportError, toImportError } from "./errors";
 import { CREDIT_WINDOW, type MainToWorker, type WorkerToMain } from "./protocol";
 import { runImport, type EmittedChunk, type ImportSink } from "./runImport";
+import { runCsvImport } from "./csvStream";
 
 /** Counting gate: acquire() waits until a credit is free. */
 export class CreditGate {
@@ -51,9 +52,22 @@ export function createWorkerHandler(post: Post): (message: MainToWorker) => void
   const controller = new AbortController();
   let started = false;
   let maxChunkBytes = 0;
+  /** Range reads waiting for the main thread (a file on disk). */
+  const reads = new Map<number, { resolve: (bytes: ArrayBuffer) => void; reject: (error: Error) => void }>();
+  let readSeq = 0;
 
   return (message) => {
     switch (message.t) {
+      case "range": {
+        reads.get(message.id)?.resolve(message.bytes);
+        reads.delete(message.id);
+        return;
+      }
+      case "rangeError": {
+        reads.get(message.id)?.reject(new Error(message.message));
+        reads.delete(message.id);
+        return;
+      }
       case "credit":
         gate.release(message.n);
         return;
@@ -81,11 +95,29 @@ export function createWorkerHandler(post: Post): (message: MainToWorker) => void
           tabDone: (summary) => post({ t: "tabDone", summary }),
           progress: (progress) => post({ t: "progress", progress }),
         };
-        runImport(message.file, sink, {
+        // A file on disk is read through the main thread, a range at a time (see ByteSource).
+        const handed = message.file;
+        const source: Blob =
+          handed instanceof Blob
+            ? handed
+            : ({
+                size: handed.remote.size,
+                name: handed.remote.name,
+                slice: (start = 0, end = handed.remote.size) => ({
+                  arrayBuffer: () =>
+                    new Promise<ArrayBuffer>((resolve, reject) => {
+                      const id = ++readSeq;
+                      reads.set(id, { resolve, reject });
+                      post({ t: "read", id, start, end });
+                    }),
+                }),
+              } as unknown as Blob);
+        (message.options.format === "csv" ? runCsvImport : runImport)(source, sink, {
           maxChunkBytes: () => maxChunkBytes,
           stringBudgetBytes: message.options.stringBudgetBytes,
           headRawBytes: message.options.headRawBytes,
           rawCap: message.options.rawCap,
+          preview: message.options.preview,
           signal: controller.signal,
         }).then(
           (summary) => post({ t: "done", summary }),
