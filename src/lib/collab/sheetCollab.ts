@@ -5,6 +5,7 @@ import type { Event } from "nostr-tools";
 import { KIND_SHEET } from "../constants";
 import { fetchEventsMany } from "../nostr";
 import type { LibraryEntry } from "../types";
+import { kvGetJson, kvSetJson } from "../storage/kv";
 import {
   KIND_ROSTER,
   attestAsPerson,
@@ -49,19 +50,12 @@ interface StoredWriter {
 const WRITERS_KEY = "formstr-sheets:writers";
 
 function loadWriters(): Record<string, StoredWriter> {
-  try {
-    return JSON.parse(localStorage.getItem(WRITERS_KEY) ?? "{}") as Record<string, StoredWriter>;
-  } catch {
-    return {};
-  }
+  return kvGetJson<Record<string, StoredWriter>>(WRITERS_KEY) ?? {};
 }
 
 function saveWriter(coordinate: string, writer: StoredWriter): void {
-  try {
-    localStorage.setItem(WRITERS_KEY, JSON.stringify({ ...loadWriters(), [coordinate]: writer }));
-  } catch {
-    // Storage full: a new author key is made next time (a second version of the same person; harmless).
-  }
+  // Storage full: a new author key is made next time (a second version of the same person; harmless).
+  kvSetJson(WRITERS_KEY, { ...loadWriters(), [coordinate]: writer });
 }
 
 /** The secret of this device's author key for a sheet, made now if there is none yet (no attestation needed to sign uploads). */

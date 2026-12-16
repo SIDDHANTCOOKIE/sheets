@@ -23,6 +23,9 @@ export interface EmittedChunk {
   frame: Uint8Array;
   /** sha256 hex of the frame. */
   hash: string;
+  /** A stand-in for the head while the rest is read (StreamedChunk.preview). */
+  preview?: true;
+  cols?: number;
 }
 
 export interface TabSummary {
@@ -66,6 +69,8 @@ export interface ImportOptions {
   /** Raw-size knobs of the chunk writer (tests use small values). */
   headRawBytes?: number;
   rawCap?: number;
+  /** Send head previews (StreamedChunk.preview). */
+  preview?: boolean;
   /** Minimum ms between progress calls. Default 250. */
   progressIntervalMs?: number;
 }
@@ -76,6 +81,8 @@ export interface ImportSummary {
   cells: number;
   /** What was not carried over, in words for the user. */
   dropped: string[];
+  /** A .csv: how it was written, so it can be written back the same way. */
+  csv?: import("./csvStream").CsvDialect;
 }
 
 export async function runImport(source: Blob, sink: ImportSink, options: ImportOptions): Promise<ImportSummary> {
@@ -122,6 +129,7 @@ async function importAll(source: Blob, sink: ImportSink, options: ImportOptions)
       max: options.maxChunkBytes,
       headRawBytes: options.headRawBytes,
       rawCap: options.rawCap,
+      preview: options.preview,
       onChunk: async (chunk) => {
         const { frame, ...rest } = chunk;
         await sink.chunk({ tab, ...rest, frame });

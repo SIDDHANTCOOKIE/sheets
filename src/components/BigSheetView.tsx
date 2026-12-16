@@ -23,13 +23,16 @@ import {
   type Block,
 } from "../lib/v2/bigClipboard";
 import { NoStorageServerError, type SheetRootV2 } from "../lib/v2/root";
-import { deleteBlobs } from "../lib/v2/blossom";
+import { deleteBlobs, editKeySigner } from "../lib/v2/blossom";
+import { LOCAL_ENV } from "../lib/storage/localBlobs";
+import { trackBigWork, type OpeningFile } from "../lib/storage/bigLocal";
+import { beforeAppClose, openFileWriter, type FileStat } from "../lib/platform";
 import { uploadProgress } from "../lib/v2/progress";
 import type { LibraryEntry } from "../lib/types";
 import type { WorkbookCell, WorkbookDocument } from "../lib/workbook";
 import { cellDisplay } from "../lib/workbook/format";
 import { BigFindBar } from "./BigFindBar";
-import { exportBigSheet } from "../lib/v2/bigExport";
+import { exportBigSheet, writeBigCsv, writeBigSheet } from "../lib/v2/bigExport";
 import { downloadBlob } from "../lib/xlsx";
 import { fileSafeName } from "../lib/utils";
 import { PersonDialog, TagDialog, type PersonChoice } from "./CellMetaDialogs";
@@ -58,6 +61,20 @@ import { canWrite } from "../lib/collab/sheetCollab";
 
 export type BigStatus = "loading" | "saving" | "unsaved" | "saved";
 
+/** Desktop: what the editor around a big file on disk asks of its sheet. */
+export interface BigFileHandle {
+  /** Writes the sheet to `path` (its own file, or Save as), streaming: the sheet is read a chunk at a time. */
+  write(path: string, format: "xlsx" | "csv"): Promise<FileStat>;
+  /** Stores edits in the chunks on this computer (like Excel's AutoRecover), without writing the file. */
+  checkpoint(): Promise<void>;
+  /** Stores what is left, then makes the sheet read-only and stores nothing more (moving it, or reading it again). */
+  pause(): Promise<void>;
+  /** Undoes pause (the move or the new read failed). */
+  resume(): void;
+}
+
+/** A big file's edits are stored in its chunks after this long without typing (and when the window hides or closes). */
+const LOCAL_CHECKPOINT_MS = 20_000;
 
 /** The formula engine's number formatter (scientific, accounting, times, dates, [$€-407]...), once it has loaded. */
 let formatter: ((value: number, format: string) => string) | null = null;
@@ -66,6 +83,12 @@ void import("@formstr/sheets-formula").then((engine) => {
 });
 /** Formats the simple, common cases are handled by cellDisplay; the rest go to the engine's formatter. */
 const SIMPLE_FORMAT = /^(General|@|#,##0(\.0+)?|0(\.0+)?%?|#,##0(\.0+)?%|\$#,##0(\.0+)?|yyyy-mm-dd)$/;
+
+/** A cell as a CSV field: what it shows, except that a plain number is written exactly (no thousands separators). */
+function csvText(cell: WorkbookCell): string {
+  if (!cell.display && typeof cell.value === "number" && !cell.style?.numberFormat) return String(cell.value);
+  return shown(cell);
+}
 
 function shown(cell: WorkbookCell | null | undefined): string {
   if (!cell) return "";
@@ -185,8 +208,17 @@ export function BigSheetView({
   host,
   onStatus,
   incoming,
+  fileHandle,
+  onSaveFile,
+  opening,
 }: {
   entry: LibraryEntry;
+  /** Desktop, a big file still being read: `root` is what is read so far; the sheet fills in and is read-only until it is read. */
+  opening?: OpeningFile;
+  /** Desktop, a big file on disk: the editor writes the file through this. */
+  fileHandle?: React.MutableRefObject<BigFileHandle | null>;
+  /** Desktop, a big file on disk: the Save button asks the editor to write the file (it may ask first). */
+  onSaveFile?: () => void;
   root?: SheetRootV2;
   document?: WorkbookDocument;
   /**
@@ -215,7 +247,23 @@ export function BigSheetView({
   // Created once per root: recreating it (e.g. when the server list loads) would drop unsaved edits.
   const serversRef = useRef(library.blossomServers);
   // A small sheet comes as a document and is held in memory; a big one comes as a root and is read a chunk at a time.
-  const store = useMemo(() => (document ? BigSheetStore.fromDocument(document) : new BigSheetStore(root as SheetRootV2, serversRef.current)), [root, document]);
+  // A big file on disk keeps its chunks on this computer: no server is ever asked for them.
+  const localFile = !document && !!entry.file?.big;
+  const store = useMemo(
+    () =>
+      document
+        ? BigSheetStore.fromDocument(document)
+        : localFile
+          ? new BigSheetStore(root as SheetRootV2, [], LOCAL_ENV)
+          : new BigSheetStore(root as SheetRootV2, serversRef.current),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [root, document],
+  );
+  /** A big file: edits are stored here but not written to the file yet. */
+  const [fileDirty, setFileDirty] = useState(false);
+  /** A big file is being written, moved or read again: the sheet is read-only meanwhile. */
+  const [busyFile, setBusyFile] = useState(false);
+  const writingFile = busyFile;
   const [ready, setReady] = useState(false);
   const [openError, setOpenError] = useState("");
   const [tab, setTab] = useState(0);
@@ -260,7 +308,10 @@ export function BigSheetView({
   const refBase = useRef<string | null>(null);
   /** How far the cell editor's text is scrolled sideways (the colour layer follows it). */
   const [editScroll, setEditScroll] = useState(0);
-  const canEdit = BIG_SHEET_EDITING && canWrite(entry);
+  // A file still being read: what is read so far is shown, and nothing can change until it is all read.
+  const [reading, setReading] = useState(() => (opening && !opening.final ? { ...opening.read } : null));
+  const stillReading = !!reading;
+  const canEdit = BIG_SHEET_EDITING && canWrite(entry) && !writingFile && !stillReading;
   // The grid's callbacks are created once, so they read the latest state through these refs.
   const live = useRef({ canEdit, editing, painting, tab });
   live.current = { canEdit, editing, painting, tab };
@@ -283,6 +334,48 @@ export function BigSheetView({
       off();
     };
   }, [store]);
+
+  // The rest of a file being read arrives here: the store takes each longer chunk list, then the final root.
+  useEffect(() => {
+    if (!opening || !ready) return;
+    let gone = false;
+    let applied: SheetRootV2 | null = root ?? null;
+    let chain = Promise.resolve();
+    const update = () => {
+      if (gone) return;
+      if (opening.error) {
+        setOpenError(opening.error);
+        return;
+      }
+      const next = opening.root;
+      const final = !!opening.final;
+      if (!final) setReading({ ...opening.read });
+      if (!next || next === applied) {
+        if (final) setReading(null);
+        return;
+      }
+      applied = next;
+      chain = chain
+        .then(() => store.grow(next, final))
+        .then(() => {
+          if (!gone && final) setReading(null);
+        })
+        .catch(async (error) => {
+          // A partial root may name a preview already cleaned up: the final root replaces it, and that's what counts.
+          if (!final && !opening.error) {
+            applied = null;
+            return;
+          }
+          if (!gone) setOpenError(error instanceof Error ? error.message : String(error));
+        });
+    };
+    const off = opening.subscribe(update);
+    update();
+    return () => {
+      gone = true;
+      off();
+    };
+  }, [opening, ready, root, store]);
 
   const info = store.tabs[tab];
 
@@ -562,7 +655,8 @@ export function BigSheetView({
   };
 
   useEffect(() => {
-    if (!ready || !entry.collab) return;
+    // Nothing to share live on a sheet that was never published (and a file on this computer stays on it).
+    if (!ready || !entry.collab || entry.draft || entry.file) return;
     const channel = library.openLive(entry, (message) => {
       const { payload } = message;
       if (payload.presence) {
@@ -1189,8 +1283,190 @@ export function BigSheetView({
   const autosaveTimer = useRef<number | null>(null);
   const autosaveRef = useRef<() => void>(() => {});
 
+  // --- a big file on disk --------------------------------------------------------------------------
+  // The stored state this sheet works on: its generation (a store must follow the one it read) and the CSV dialect.
+  const localState = useMemo(
+    // A file still being read has no stored state yet (or the one before this read): it is read once it is stored.
+    () => (localFile && !stillReading ? library.bigFileState(entry) : Promise.resolve(null)),
+    // Read once per opened store; the entry object changes with every library update.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [store, localFile, stillReading],
+  );
+  const genRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (!localFile) return;
+    let gone = false;
+    genRef.current = null;
+    localState.then(
+      (state) => {
+        if (gone || !state) return;
+        genRef.current = state.gen;
+        setFileDirty(state.fileDirty);
+      },
+      // Storing and writing wait for this state and report the failure themselves (nothing is written without it).
+      (error) => console.error("This file's state on this computer couldn't be read.", error),
+    );
+    return () => {
+      gone = true;
+    };
+  }, [localState, localFile]);
+
+  /** Opened and readable: only then may anything be stored or written (an unopened store has no tabs). */
+  const readyRef = useRef(false);
+  readyRef.current = ready && !openError && !stillReading;
+  /** Moving to the cloud or reading the file again: nothing more is stored from this sheet. */
+  const pausedRef = useRef(false);
+  const checkpointRun = useRef<Promise<void> | null>(null);
+  /** The file being written (Ctrl+S): pausing waits for it. */
+  const writeRun = useRef<Promise<unknown> | null>(null);
+
+  /** Stores the edits in the chunks on this computer, then the chunk list; old chunks go once the list is stored. */
+  const storeEdits = useCallback(async (): Promise<void> => {
+    // A run that failed is not this one's failure: wait for it, then try (it may store what that one couldn't).
+    while (checkpointRun.current) await checkpointRun.current.catch(() => {});
+    if (!readyRef.current || !store.hasChanges) return;
+    const run = (async () => {
+      const state = await localState;
+      const gen = genRef.current ?? state?.gen;
+      if (gen == null) throw new Error("This file's working copy is gone. Open the file again.");
+      const next = await store.save({ servers: store.root.servers, replicas: 1, signer: editKeySigner(entry.editKey as string), ...LOCAL_ENV });
+      genRef.current = await library.storeBigFile(entry, next, true, store.blobHolds().map((hold) => hold.x), gen);
+      setFileDirty(true);
+    })();
+    checkpointRun.current = trackBigWork(entry.coordinate, run);
+    try {
+      await run;
+    } finally {
+      checkpointRun.current = null;
+    }
+  }, [entry, library, localState, store]);
+  const checkpoint = useCallback(async () => {
+    if (!localFile || pausedRef.current) return;
+    await storeEdits();
+  }, [localFile, storeEdits]);
+
+  // Edits not stored yet are stored when the window hides, the app closes, or the sheet is left.
+  const checkpointRef = useRef(checkpoint);
+  checkpointRef.current = checkpoint;
+  useEffect(() => {
+    // A new store (the file read again, or moved to the cloud): the old one's pause doesn't apply to it.
+    pausedRef.current = false;
+    setBusyFile(false);
+    if (!localFile) return;
+    const onHide = () => {
+      if (window.document.visibilityState === "hidden") void checkpointRef.current().catch(() => {});
+    };
+    window.document.addEventListener("visibilitychange", onHide);
+    const offClose = beforeAppClose(() => checkpointRef.current().catch(() => {}));
+    return () => {
+      window.document.removeEventListener("visibilitychange", onHide);
+      offClose();
+      void checkpointRef.current().catch((error) => console.error("Edits to this file could not be stored.", error));
+    };
+  }, [localFile, store]);
+
+  /** The write running now, if any (see writeFile). */
+  const writing = useRef<{ path: string; format: "xlsx" | "csv"; result: Promise<FileStat> } | null>(null);
+  const writeOnce = useCallback(
+    async (path: string, format: "xlsx" | "csv"): Promise<FileStat> => {
+      const name = path.split(/[\\/]/).pop() ?? path;
+      const report = (phase: "uploading" | "done" | "error", message: string, done = 0, total = 0, error?: string) =>
+        uploadProgress.report({ phase, message, error, tabs: [], bytesDone: done, bytesTotal: total, blobsDone: 0, blobsTotal: 0, servers: [], local: { file: name, action: "saving" } });
+      setBusyFile(true);
+      let finished: () => void = () => {};
+      writeRun.current = new Promise<void>((resolve) => (finished = resolve));
+      try {
+        await storeEdits();
+        const stamp = store.changeCount;
+        const writer = await openFileWriter(path);
+        try {
+          const sink = (data: Uint8Array) => writer.write(data);
+          const onProgress = (done: number, total: number) => report("uploading", `Writing part ${done} of ${total}…`, done, total);
+          // A .csv is written the way it was read (encoding, byte-order mark, separator); a new one as UTF-8 with commas.
+          // The dialect comes from the stored state, waited for here: written before it is known, a semicolon or
+          // Windows-1252 file would come out as UTF-8 with commas.
+          const state = await localState;
+          const dialect = entry.file?.format === "csv" ? state?.csv : undefined;
+          if (format === "csv" && entry.file?.format === "csv" && !dialect) {
+            throw new Error("How this CSV file is written (its encoding and separator) isn't known, so it wasn't saved over. Use Save as.");
+          }
+          if (format === "csv") await writeBigCsv(store, tab, sink, { onProgress, display: csvText, dialect });
+          else await writeBigSheet(store, sink, { title: entry.title, onProgress });
+        } catch (error) {
+          await writer.abort();
+          throw error;
+        }
+        const stat = await writer.commit();
+        if (store.changeCount === stamp && !store.hasChanges && genRef.current != null) {
+          const gen = genRef.current;
+          genRef.current = await trackBigWork(
+            entry.coordinate,
+            library.storeBigFile(entry, store.root, false, store.blobHolds().map((hold) => hold.x), gen),
+          );
+          setFileDirty(false);
+        }
+        report("done", "Saved. The file on disk has every change.", 1, 1);
+        return stat;
+      } catch (error) {
+        report("error", "The file was not changed.", 0, 0, error instanceof Error ? error.message : String(error));
+        throw error;
+      } finally {
+        writeRun.current = null;
+        finished();
+        setBusyFile(false);
+      }
+    },
+    [entry, library, store, storeEdits, tab],
+  );
+  const writeFile = useCallback(
+    async (path: string, format: "xlsx" | "csv"): Promise<FileStat> => {
+      if (!readyRef.current) throw new Error("The file hasn't finished opening. Nothing was written.");
+      if (pausedRef.current) throw new Error("The file is busy. Try again in a moment.");
+      // One write at a time: Ctrl+S pressed again (or held) while a big file is being written joins that write
+      // instead of starting a second one over it.
+      const running = writing.current;
+      if (running) {
+        if (running.path === path && running.format === format) return running.result;
+        throw new Error("The file is still being saved. Try again once it has finished.");
+      }
+      const result = writeOnce(path, format);
+      writing.current = { path, format, result };
+      try {
+        return await result;
+      } finally {
+        if (writing.current?.result === result) writing.current = null;
+      }
+    },
+    [writeOnce],
+  );
+  if (fileHandle) {
+    fileHandle.current = localFile
+      ? {
+          write: writeFile,
+          checkpoint,
+          pause: async () => {
+            // Read-only from now on; edits made so far are stored first, then nothing more is.
+            setBusyFile(true);
+            while (writeRun.current) await writeRun.current;
+            await storeEdits();
+            pausedRef.current = true;
+          },
+          resume: () => {
+            pausedRef.current = false;
+            setBusyFile(false);
+          },
+        }
+      : null;
+  }
+
   /** `auto`: started by autosave, not by the Save button (no "Saved." toast; a failed one is not retried by itself). */
   const save = useCallback(async (auto = false) => {
+    if (localFile) {
+      // Autosave stores edits on this computer; only Save (the editor's) writes the file.
+      if (auto) await checkpoint().catch((error) => toast(error instanceof Error ? error.message : "Couldn't store your edits.", "error"));
+      else onSaveFile?.();
+      return;
+    }
     if (host) {
       if (store.hasChanges || host.unsaved) await host.save();
       return;
@@ -1238,7 +1514,7 @@ export function BigSheetView({
       // Typing went on during the upload: those edits were not part of it, so they get their own save.
       if (saved && store.hasChanges) autosaveRef.current();
     }
-  }, [entry, host, library, store, toast]);
+  }, [checkpoint, entry, host, library, localFile, onSaveFile, store, toast]);
   // Tab and title changes are not sent live: they travel with a save, made soon after them.
   const saveSoonTimer = useRef(0);
   saveSoonRef.current = () => {
@@ -1254,11 +1530,12 @@ export function BigSheetView({
     autosaveTimer.current = window.setTimeout(() => {
       autosaveTimer.current = null;
       void save(true);
-    }, AUTOSAVE_DELAY_MS);
+    }, localFile ? LOCAL_CHECKPOINT_MS : AUTOSAVE_DELAY_MS);
   };
   // What the sheet is doing right now, for the status chip: saving first, then downloading rows, then waiting to be saved.
   const lastStatus = useRef<BigStatus | null>(null);
-  const status: BigStatus = saving ? "saving" : store.loadingCount > 0 ? "loading" : store.hasChanges ? "unsaved" : "saved";
+  const status: BigStatus =
+    saving || writingFile ? "saving" : store.loadingCount > 0 ? "loading" : store.hasChanges || (localFile && fileDirty) ? "unsaved" : "saved";
   useEffect(() => {
     if (status === lastStatus.current) return;
     const report = () => {
@@ -1286,7 +1563,7 @@ export function BigSheetView({
   );
 
   useEffect(() => {
-    if (host) return; // the editor around a small sheet handles Ctrl+S
+    if (host || localFile) return; // the editor around a small sheet, or a file on disk, handles Ctrl+S
     const onKey = (event: KeyboardEvent) => {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
         event.preventDefault();
@@ -1295,15 +1572,15 @@ export function BigSheetView({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [host, save]);
+  }, [host, localFile, save]);
 
   useEffect(() => {
     const warn = (event: BeforeUnloadEvent) => {
-      if (store.hasChanges) event.preventDefault();
+      if (store.hasChanges || (localFile && fileDirty)) event.preventDefault();
     };
     window.addEventListener("beforeunload", warn);
     return () => window.removeEventListener("beforeunload", warn);
-  }, [store]);
+  }, [store, localFile, fileDirty]);
 
   const commit = async (move: "down" | "next" | "none") => {
     if (!editing) return;
@@ -1575,12 +1852,25 @@ export function BigSheetView({
           }}
         />
         <span className="big-sheet-note">
-          {calculating ?? (store.tabs[tab].layout.filter && !selectedCell?.comment ? `Filter on column ${columnName(store.tabs[tab].layout.filter.col)} ${store.tabs[tab].layout.filter.summary} · ${store.tabs[tab].layout.filter.hidden.length.toLocaleString()} rows hidden` : selectedCell?.comment ? `💬 ${selectedCell.comment}` : totals || `${rows.toLocaleString()} rows${store.inMemory ? "" : " · large sheet mode"}${canEdit ? "" : " · read-only"}`)}
+          {reading
+            ? `Reading the file${reading.total ? ` · ${Math.floor((reading.done / reading.total) * 100)}%` : "…"} · ${rows.toLocaleString()} rows so far · editing starts when it's read`
+            : calculating ?? (store.tabs[tab].layout.filter && !selectedCell?.comment ? `Filter on column ${columnName(store.tabs[tab].layout.filter.col)} ${store.tabs[tab].layout.filter.summary} · ${store.tabs[tab].layout.filter.hidden.length.toLocaleString()} rows hidden` : selectedCell?.comment ? `💬 ${selectedCell.comment}` : totals || `${rows.toLocaleString()} rows${store.inMemory ? "" : " · large sheet mode"}${canEdit ? "" : " · read-only"}`)}
         </span>
-        <button type="button" className="big-sheet-calc big-sheet-download" disabled={!!calculating} onClick={() => void downloadXlsx()} title="Download every tab as an .xlsx file">
+        <button type="button" className="big-sheet-calc big-sheet-download" disabled={!!calculating || stillReading} onClick={() => void downloadXlsx()} title="Download every tab as an .xlsx file">
           Download .xlsx
         </button>
-        {canEdit && (
+        {localFile && canWrite(entry) ? (
+          <button
+            type="button"
+            className={`btn btn-primary btn-sm big-sheet-save${store.hasChanges || fileDirty ? "" : " is-clean"}`}
+            disabled={writingFile || !(store.hasChanges || fileDirty)}
+            onClick={() => onSaveFile?.()}
+            title="Write your changes to the file (Ctrl+S)"
+          >
+            {writingFile ? <Loader2 size={14} className="spin" /> : <Save size={14} />}
+            {writingFile ? "Saving…" : store.hasChanges || fileDirty ? "Save" : "Saved"}
+          </button>
+        ) : canEdit && (
           <button type="button" className={`btn btn-primary btn-sm big-sheet-save${store.hasChanges || host?.unsaved ? "" : " is-clean"}`} disabled={saving || !!host?.saving || !(store.hasChanges || host?.unsaved)} onClick={() => void save()}>
             {saving || host?.saving ? <Loader2 size={14} className="spin" /> : <Save size={14} />}
             {store.hasChanges || host?.unsaved ? (store.inMemory || store.dirtyCount === 0 ? "Save" : `Save ${store.dirtyCount} changed chunk${store.dirtyCount === 1 ? "" : "s"}`) : "Saved"}

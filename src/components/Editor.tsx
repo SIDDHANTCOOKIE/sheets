@@ -11,6 +11,7 @@ import {
   Eye,
   FileDown,
   FileSpreadsheet,
+  FolderOpen,
   HardDrive,
   Info,
   KeyRound,
@@ -18,13 +19,15 @@ import {
   LockKeyhole,
   MoreHorizontal,
   RefreshCw,
+  Save,
   Share2,
   Trash2,
 } from "lucide-react";
 import { AUTOSAVE_DELAY_MS, AUTOSAVE_ENABLED } from "../lib/constants";
 import type { BigSheetStore } from "../lib/v2/bigSheet";
 import { NoStorageServerError, OPEN_MAX_CELLS, SheetTooLargeToOpenError, type SheetRootV2, type SheetSize } from "../lib/v2/root";
-import { BigSheetView, type BigStatus } from "./BigSheetView";
+import { BigSheetView, type BigFileHandle, type BigStatus } from "./BigSheetView";
+import { openingFile, type OpeningFile } from "../lib/storage/bigLocal";
 import { Avatar } from "./Avatar";
 import { Dialog } from "./Dialog";
 import { Menu, MenuItem, MenuSeparator } from "./Menu";
@@ -39,17 +42,97 @@ import { useToast } from "../providers/ToastProvider";
 import { saveDocCache } from "../lib/local";
 import { collectReferencedPubkeys } from "../lib/workbook";
 import { exportActiveSheetCsv, exportSpreadsheet } from "../lib/xlsx";
+import { fileStat, isDesktopApp, pickSavePath, reopenFile, revealFile, wholeFile, type FileStat, type OpenedFile } from "../lib/platform";
+import { acceptFolderCopy, changedFolderCopy, folderCopyOf } from "../lib/storage/sheetsFolder";
+import { kvGet, kvSet } from "../lib/storage/kv";
+import { cloudSyncStatus, cloudUploadOwed, onCloudSyncStatus } from "../lib/storage/cloudSync";
+import { createWorkbookFromFortune } from "../lib/workbook";
 import { formatRelativeTime, shortNpub } from "../lib/utils";
-import type { LibraryEntry, SaveState, SheetDocument } from "../lib/types";
+import type { LibraryEntry, LoadedDocument, SaveState, SheetDocument } from "../lib/types";
 import { canWrite, isCollab } from "../lib/collab/sheetCollab";
 import { sheetPath } from "../lib/routes";
 import type { TheirVersion } from "../lib/collab/merge";
 
 type RemoteUpdate = { doc: SheetDocument; event: Event };
 
+/** A file changed outside the app: a local-file sheet's own file, or a cloud sheet's copy in the sheets folder. */
+type OutsideChange = { kind: "file" | "copy"; path: string; stat: FileStat };
+
+/** The user closed the "before you save over this file" question without saving. */
+class SaveCancelled extends Error {}
+
+/** Reads a spreadsheet file into a workbook (local files and folder copies changed outside the app). */
+async function workbookFromFile(opened: OpenedFile, title: string): Promise<SheetDocument> {
+  const { parseSpreadsheetFile } = await import("../lib/xlsx");
+  const imported = await parseSpreadsheetFile(await wholeFile(opened), title);
+  if (imported.sheets.length === 0) throw new Error("This file has no worksheets.");
+  return { ...createWorkbookFromFortune(title, imported.sheets), title };
+}
+
+/** How long the check against the relays may take before it counts as not confirmed (and is tried again later). */
+const CHECK_TIMEOUT_MS = 60_000;
+
+/** A local file sheet autosaves only a recovery copy on this device, this soon after an edit. */
+const FILE_RECOVERY_DELAY_MS = 3000;
+
 /** Do two documents hold the same sheets (ignoring when they were saved)? */
 function sameContent(a: SheetDocument, b: SheetDocument): boolean {
   return JSON.stringify(a.sheets) === JSON.stringify(b.sheets);
+}
+
+/** Status bar: the upload of a file that is also kept on the user's storage servers (lib/storage/cloudSync.ts). */
+function CloudSyncLabel({ coordinate, onRetry }: { coordinate: string; onRetry: () => void }) {
+  const [status, setStatus] = useState(() => cloudSyncStatus(coordinate));
+  useEffect(() => {
+    setStatus(cloudSyncStatus(coordinate));
+    return onCloudSyncStatus(() => setStatus(cloudSyncStatus(coordinate)));
+  }, [coordinate]);
+  // Re-render each minute so "uploaded 2 min ago" stays true.
+  const [, tick] = useState(0);
+  useEffect(() => {
+    const timer = window.setInterval(() => tick((n) => n + 1), 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
+  if (!status && cloudUploadOwed(coordinate)) {
+    return (
+      <span className="statusbar-cloud is-failed">
+        <CloudOff size={11} /> Not uploaded yet ·{" "}
+        <button type="button" onClick={onRetry}>
+          Upload now
+        </button>
+      </span>
+    );
+  }
+  if (!status) {
+    return (
+      <span className="statusbar-cloud">
+        <CloudUpload size={11} /> On your servers too
+      </span>
+    );
+  }
+  if (status.state === "uploading") {
+    return (
+      <span className="statusbar-cloud is-uploading">
+        <Loader2 size={11} className="spin" /> Uploading to your servers
+        {status.total ? ` (${Math.round(((status.done ?? 0) / status.total) * 100)}%)` : "…"}
+      </span>
+    );
+  }
+  if (status.state === "uploaded") {
+    return (
+      <span className="statusbar-cloud is-uploaded">
+        <CheckCircle2 size={11} /> Uploaded {formatRelativeTime(status.at).toLowerCase()}
+      </span>
+    );
+  }
+  return (
+    <span className="statusbar-cloud is-failed" title={status.error}>
+      <CloudOff size={11} /> Upload failed ·{" "}
+      <button type="button" onClick={onRetry}>
+        Try again
+      </button>
+    </span>
+  );
 }
 
 function roleRank(role: LibraryEntry["role"]): number {
@@ -112,6 +195,17 @@ export function Editor() {
   const entryKey = entry ? `${entry.coordinate}|${entry.viewKey}|${entry.editKey ?? ""}|${entry.role}|${entry.collab?.linkWriteKey ?? ""}` : "";
   const entryRef = useRef<LibraryEntry | null>(entry);
 
+  // A file kept on the user's servers too whose last upload didn't finish (failed, or the app closed during it):
+  // tried again when the sheet opens, in the background.
+  const syncCoordinate = entry?.file?.cloud ? entry.coordinate : null;
+  useEffect(() => {
+    if (!syncCoordinate || !cloudUploadOwed(syncCoordinate) || cloudSyncStatus(syncCoordinate)?.state === "uploading") return;
+    const current = entryRef.current;
+    if (current?.coordinate === syncCoordinate) void library.syncFileToCloud(current);
+    // Once per sheet opened.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [syncCoordinate]);
+
   const [sheetDocument, setSheetDocument] = useState<SheetDocument | null>(null);
   const documentRef = useRef<SheetDocument | null>(null);
   const [title, setTitle] = useState("");
@@ -120,6 +214,10 @@ export function Editor() {
   // Set when the sheet is too big for the editor: shown instead of the grid, nothing is downloaded.
   const [tooLarge, setTooLarge] = useState<SheetSize | null>(null);
   const [bigRoot, setBigRoot] = useState<SheetRootV2 | null>(null);
+  /** A big file still being read: bigRoot is what is read so far, and the sheet fills in from this. */
+  const [bigOpening, setBigOpening] = useState<OpeningFile | null>(null);
+  /** Bumped to open the sheet again from scratch (a big file read again turned out not to be big any more). */
+  const [reopenCount, setReopenCount] = useState(0);
   // A big sheet's own status (see BigSheetView), and a short "Loaded" once a download has finished.
   const [bigStatus, setBigStatus] = useState<BigStatus>("saved");
   const [justLoaded, setJustLoaded] = useState(false);
@@ -155,7 +253,25 @@ export function Editor() {
   const lastEventAtRef = useRef<number | undefined>(undefined);
   const lastEventIdRef = useRef<string | undefined>(undefined);
   const remoteCheckRef = useRef(false);
-  const saveNowRef = useRef<() => Promise<void>>(async () => {});
+  const [outside, setOutside] = useState<OutsideChange | null>(null);
+  /** Before the first save over a spreadsheet: what isn't kept. Resolves true to save. */
+  const [fileWarning, setFileWarning] = useState<{ text: string; resolve: (go: boolean) => void } | null>(null);
+  /** A sheet opened from this device's copy while the relays are still being asked for a newer version. */
+  const refreshingRef = useRef(false);
+  /** A save asked for during that check, run once it ends. */
+  const saveAfterRefreshRef = useRef(false);
+  /**
+   * False while a sheet opened from this device's copy hasn't been checked against the relays yet (the check failed,
+   * timed out, or is running): nothing is uploaded until it has, so a stale copy never replaces a newer version.
+   */
+  const verifiedRef = useRef(true);
+  /** A newer version is on offer (the banner) while there are edits here: nothing is uploaded until the user picks. */
+  const conflictRef = useRef(false);
+  /** Goes up with every sheet opened, so a check that ends late knows it belongs to an earlier one. */
+  const openGenRef = useRef(0);
+  const takeRefreshedRef = useRef<(latest: LoadedDocument) => Promise<boolean>>(async () => false);
+  const runCheckRef = useRef<() => Promise<void>>(async () => {});
+  const saveNowRef = useRef<(explicit?: boolean) => Promise<void>>(async () => {});
   const scheduleSaveRef = useRef<() => void>(() => {});
   const askedForServerRef = useRef(false);
   const authPubkeyRef = useRef(auth.pubkey);
@@ -193,11 +309,39 @@ export function Editor() {
     updateSaveState("unsaved");
   }, [updateSaveState]);
 
-  const saveNow = useCallback(async () => {
+  /**
+   * Saves the sheet. A cloud sheet uploads. A file on this computer is written to its file only when the user
+   * saves (`explicit`: Ctrl+S, Save); otherwise its edits go to a recovery copy on this device, as in Office.
+   */
+  const saveNow = useCallback(async (explicit = false) => {
     const currentEntry = entryRef.current;
+    // A big file on disk: its sheet stores edits by itself; saving means writing the file.
+    if (currentEntry?.file?.big) {
+      if (explicit) await saveBigFileRef.current();
+      return;
+    }
     const currentDoc = documentRef.current;
     if (!currentEntry || !canWrite(currentEntry) || !currentDoc) {
       if (currentEntry && !canWrite(currentEntry)) updateSaveState("readonly");
+      return;
+    }
+    if (currentEntry.file && !explicit) {
+      if (!dirtyRef.current) return;
+      const recovered = await buildCurrentWorkbook(currentDoc, Date.now());
+      documentRef.current = recovered;
+      saveDocCache(currentEntry, recovered, { pending: true });
+      return;
+    }
+    // Not yet checked against the relays, or a newer version waits for the user's choice: keep the edits on this
+    // device only, and check (again) if nothing is checking now.
+    if (!currentEntry.file && (refreshingRef.current || !verifiedRef.current || conflictRef.current)) {
+      if (dirtyRef.current) {
+        const kept = await buildCurrentWorkbook(currentDoc, Date.now());
+        documentRef.current = kept;
+        saveDocCache(currentEntry, kept, { pending: true });
+      }
+      if (refreshingRef.current) saveAfterRefreshRef.current = true;
+      else if (!verifiedRef.current) void runCheckRef.current();
       return;
     }
     // Nothing was edited since the last save (or load): there is nothing to write, so no new version is published.
@@ -207,6 +351,10 @@ export function Editor() {
         window.clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
       }
+      return;
+    }
+    if (refreshingRef.current) {
+      saveAfterRefreshRef.current = true;
       return;
     }
     if (saveInFlightRef.current) {
@@ -227,9 +375,13 @@ export function Editor() {
     try {
       docToSave = await buildCurrentWorkbook(currentDoc, Date.now());
       documentRef.current = docToSave;
-      const { event } = await library.saveDocument(currentEntry, docToSave);
-      lastEventAtRef.current = event.created_at * 1000;
-      lastEventIdRef.current = event.id;
+      if (currentEntry.file) {
+        await writeLocalFileRef.current(currentEntry, docToSave);
+      } else {
+        const { event } = await library.saveDocument(currentEntry, docToSave);
+        lastEventAtRef.current = event.created_at * 1000;
+        lastEventIdRef.current = event.id;
+      }
       const editedMeanwhile =
         (store && stamp !== undefined ? !store.markSaved(stamp) : false) || titleSeqRef.current !== titleStamp;
       setLastSavedAt(Date.now());
@@ -245,12 +397,19 @@ export function Editor() {
         setDirty(false);
         updateSaveState("saved");
       }
-      if (currentEntry.title !== docToSave.title) {
+      if (currentEntry.title !== docToSave.title && !currentEntry.file) {
         void library.updateTitle(currentEntry, docToSave.title).catch(() => {});
       }
     } catch (err) {
       dirtyRef.current = true;
       setDirty(true);
+      if (currentEntry.file) {
+        updateSaveState("unsaved");
+        if (!(err instanceof SaveCancelled)) {
+          toast(err instanceof Error ? err.message : "Couldn't save the file.", "error");
+        }
+        return;
+      }
       updateSaveState("offline");
       // Every sheet is stored on storage servers: with none set up, saving is blocked until one is ticked (asked once).
       if (err instanceof NoStorageServerError && authPubkeyRef.current && !askedForServerRef.current) {
@@ -272,16 +431,261 @@ export function Editor() {
 
   saveNowRef.current = saveNow;
 
+  /**
+   * Writes a local-file sheet to its file, or to `path` (Save as). The first save over a file asks once, saying
+   * which parts of a spreadsheet the app doesn't write. An old .xls file is saved as .xlsx through Save as.
+   */
+  /** The first save over an existing file asks once, saying what the file loses. Throws SaveCancelled on "no". */
+  const confirmFileWrite = async (writing: string, text: string) => {
+    const warnedKey = `formstr-sheets:file-warned:${writing}`;
+    // Only an existing file loses anything; a file this app made holds only what it writes.
+    if (kvGet(warnedKey) || !(await fileStat(writing).catch(() => null))) return;
+    const go = await new Promise<boolean>((resolve) => setFileWarning({ text, resolve }));
+    setFileWarning(null);
+    if (!go) throw new SaveCancelled();
+    kvSet(warnedKey, "1");
+  };
+
+  /** Desktop: the sheet of a big file on disk (see BigSheetView), which writes the file. */
+  const bigFileRef = useRef<BigFileHandle | null>(null);
+  /** Writes a big file to its file, or to `path` (Save as), streaming. Reports problems itself. */
+  const saveBigFileRef = useRef(async (_path?: string): Promise<boolean> => false);
+  saveBigFileRef.current = async (path?: string) => {
+    const currentEntry = entryRef.current;
+    const handle = bigFileRef.current;
+    if (!currentEntry?.file?.big || !handle) return false;
+    const target = path ?? currentEntry.file.path;
+    const format = /\.csv$/i.test(target) ? "csv" : "xlsx";
+    const tabs = bigRoot?.tabs.length ?? 1;
+    try {
+      await confirmFileWrite(
+        target,
+        format === "csv"
+          ? `A .csv file holds one sheet as plain values, so only the sheet you have open is saved${tabs > 1 ? ` (not the other ${tabs - 1})` : ""}, without formulas or formatting.`
+          : "Formstr Sheets saves values, formulas, number formats, fonts, fills, borders, merged cells, column widths, row heights, frozen panes, links, dropdowns and conditional formatting. Charts, pictures, comments, pivot tables and macros in this file aren't kept. Use Save as to keep the original as it is.",
+      );
+      const stat = await handle.write(target, format);
+      const updated = library.noteLocalFile(currentEntry, stat, path);
+      if (updated) {
+        entryRef.current = updated;
+        setTitle(updated.title);
+      }
+      return true;
+    } catch (err) {
+      if (!(err instanceof SaveCancelled)) toast(err instanceof Error ? err.message : "Couldn't save the file.", "error");
+      return false;
+    }
+  };
+
+  const writeLocalFileRef = useRef(async (_entry: LibraryEntry, _doc: SheetDocument, _path?: string) => {});
+  writeLocalFileRef.current = async (fileEntry: LibraryEntry, doc: SheetDocument, path?: string) => {
+    const file = fileEntry.file;
+    if (!file) return;
+    let target = path;
+    if (!target && file.format === "xls") {
+      target = (await pickSavePath(`${doc.title}.xlsx`)) ?? undefined;
+      if (!target) throw new SaveCancelled();
+    }
+    const writing = target ?? file.path;
+    {
+      const csv = /\.csv$/i.test(writing);
+      const text = csv
+        ? doc.sheets.length > 1
+          ? `A .csv file holds one sheet, so only the sheet you have open is saved, as plain values. The other ${doc.sheets.length - 1} sheet${doc.sheets.length === 2 ? "" : "s"} stay${doc.sheets.length === 2 ? "s" : ""} here until you close the app; use Save as to keep them in an .xlsx file.`
+          : "A .csv file holds plain values: formulas, formatting and column widths aren't saved in it."
+        : "Formstr Sheets saves values, formulas, column widths, row heights, merged cells and dropdowns. Charts, pictures, comments, conditional formatting and other Excel features in this file aren't kept. Use Save as to keep the original as it is.";
+      await confirmFileWrite(writing, text);
+    }
+    const updated = await library.saveLocalFile(fileEntry, doc, target);
+    entryRef.current = updated;
+    setTitle(updated.title);
+  };
+
+  /** Desktop: Save as. A local file then continues in the new file, like in Excel. */
+  const saveAs = async () => {
+    const currentEntry = entryRef.current;
+    if (currentEntry?.file?.big) {
+      const base = currentEntry.title || "Untitled";
+      const path = await pickSavePath(`${base}.${currentEntry.file.format === "csv" ? "csv" : "xlsx"}`);
+      if (path && (await saveBigFileRef.current(path))) toast(`Saved as ${path}`, "success");
+      return;
+    }
+    const currentDoc = documentRef.current;
+    if (!currentEntry?.file || !currentDoc) return;
+    const base = currentDoc.title || "Untitled";
+    const path = await pickSavePath(`${base}.${currentEntry.file.format === "csv" ? "csv" : "xlsx"}`);
+    if (!path) return;
+    try {
+      const doc = await buildCurrentWorkbook(currentDoc, Date.now());
+      documentRef.current = doc;
+      await writeLocalFileRef.current(currentEntry, doc, path);
+      storeRef.current?.markSaved(storeRef.current.changeCount);
+      dirtyRef.current = false;
+      setDirty(false);
+      setLastSavedAt(Date.now());
+      updateSaveState("saved");
+      toast(`Saved as ${path}`, "success");
+    } catch (err) {
+      if (!(err instanceof SaveCancelled)) toast(err instanceof Error ? err.message : "Couldn't save the file.", "error");
+    }
+  };
+
+  const saveAsRef = useRef(saveAs);
+  saveAsRef.current = saveAs;
+
+  /** A local file becomes a cloud sheet: uploaded now, then saved like any other sheet. The file stays as it is. */
+  const moveToCloud = async () => {
+    const currentEntry = entryRef.current;
+    if (!currentEntry?.file) return;
+    if (currentEntry.file.big) {
+      const handle = bigFileRef.current;
+      try {
+        // Read-only during the move: an edit made while the chunks are copied would not be in the cloud copy.
+        await handle?.pause();
+        const moved = await library.moveBigFileToCloud(currentEntry);
+        entryRef.current = moved.entry;
+        setBigRoot(moved.root);
+        toast("Moved to the cloud. Saves now go to your storage servers.", "success");
+      } catch (err) {
+        handle?.resume();
+        toast(err instanceof Error ? err.message : "Couldn't move the file to the cloud.", "error");
+      }
+      return;
+    }
+    entryRef.current = library.moveFileToCloud(currentEntry);
+    dirtyRef.current = true;
+    updateSaveState("draft");
+    await saveNowRef.current(true);
+    if (saveStateRef.current === "saved") toast("Moved to the cloud. Saves now go to your storage servers.", "success");
+  };
+
+  /** Desktop: has this sheet's file (or its copy in the sheets folder) been changed outside the app? */
+  const checkOutsideRef = useRef(async () => {});
+  checkOutsideRef.current = async () => {
+    const currentEntry = entryRef.current;
+    if (!currentEntry || !isDesktopApp()) return;
+    if (currentEntry.file) {
+      const stat = await fileStat(currentEntry.file.path).catch(() => null);
+      if (stat && (stat.size !== currentEntry.file.size || stat.modified !== currentEntry.file.modified)) {
+        setOutside({ kind: "file", path: currentEntry.file.path, stat });
+      }
+      return;
+    }
+    const copy = await changedFolderCopy(currentEntry.coordinate).catch(() => null);
+    if (copy) setOutside({ kind: "copy", path: copy.path, stat: copy });
+  };
+
+  /** Takes in a file's outside changes: the local file's new content, or the folder copy's as an edit to upload. */
+  const loadOutside = async (change: OutsideChange) => {
+    const currentEntry = entryRef.current;
+    if (currentEntry?.file?.big && change.kind === "file") {
+      // A big file is read again into new chunks; edits made here and not saved to it are dropped.
+      const handle = bigFileRef.current;
+      try {
+        const opened = await reopenFile(change.path);
+        if (!opened) throw new Error("The file isn't there any more.");
+        // Read-only while the file is read again; on failure the sheet carries on as it was.
+        await handle?.pause();
+        const reloaded = await library.openLocalFile(opened, { reload: true });
+        entryRef.current = reloaded;
+        const state = await library.loadDocument(reloaded).then(
+          () => null,
+          (err: unknown) => (err instanceof SheetTooLargeToOpenError ? (err.root ?? null) : null),
+        );
+        setOutside(null);
+        if (state) setBigRoot(state);
+        // No longer big (rewritten smaller, say): the sheet opens again from the start, as an ordinary file.
+        else setReopenCount((count) => count + 1);
+        toast("Loaded the file again.", "info");
+      } catch (err) {
+        handle?.resume();
+        toast(err instanceof Error ? err.message : "Couldn't read the file.", "error");
+      }
+      return;
+    }
+    if (currentEntry?.file?.format === "csv" && change.kind === "file") {
+      // A CSV an earlier version opened as a small sheet: read again the careful way (it becomes a big-file sheet,
+      // which keeps its encoding and separator), never with the small reader, which would rewrite it on save.
+      try {
+        const opened = await reopenFile(change.path);
+        if (!opened) throw new Error("The file isn't there any more.");
+        entryRef.current = await library.openLocalFile(opened, { reload: true });
+        setOutside(null);
+        setReopenCount((count) => count + 1);
+        toast("Loaded the file again.", "info");
+      } catch (err) {
+        toast(err instanceof Error ? err.message : "Couldn't read the file.", "error");
+      }
+      return;
+    }
+    const currentDoc = documentRef.current;
+    if (!currentEntry || !currentDoc) return;
+    try {
+      const opened = await reopenFile(change.path);
+      if (!opened) throw new Error("The file isn't there any more.");
+      const loaded = await workbookFromFile(opened, currentDoc.title);
+      const activeId = storeRef.current?.root.activeSheetId;
+      const prepared: SheetDocument = {
+        ...loaded,
+        createdAt: currentDoc.createdAt,
+        activeSheetId: activeId && loaded.sheets.some((sheet) => sheet.id === activeId) ? activeId : loaded.activeSheetId,
+      };
+      const asEdit = change.kind === "copy";
+      applyingRemoteRef.current = true;
+      setSheetDocument(prepared);
+      documentRef.current = prepared;
+      saveDocCache(currentEntry, prepared, { pending: asEdit });
+      window.setTimeout(() => {
+        applyingRemoteRef.current = false;
+      }, 500);
+      if (change.kind === "file") {
+        library.noteLocalFile(currentEntry, opened.stat ?? change.stat);
+        dirtyRef.current = false;
+        setDirty(false);
+        updateSaveState("saved");
+      } else {
+        acceptFolderCopy(currentEntry.coordinate, opened.stat ?? change.stat);
+        dirtyRef.current = true;
+        setDirty(true);
+        scheduleSaveRef.current();
+      }
+      setOutside(null);
+      toast(asEdit ? "Loaded the changes from the file. They'll be saved to the cloud." : "Loaded the file again.", "info");
+    } catch (err) {
+      toast(err instanceof Error ? err.message : "Couldn't read the file.", "error");
+    }
+  };
+
+  const ignoreOutside = (change: OutsideChange) => {
+    const currentEntry = entryRef.current;
+    if (currentEntry) {
+      if (change.kind === "file") library.noteLocalFile(currentEntry, change.stat);
+      else acceptFolderCopy(currentEntry.coordinate, change.stat);
+    }
+    setOutside(null);
+  };
+
+  // Desktop: look again whenever the window comes back to the front (the file may have been edited in Excel).
+  useEffect(() => {
+    if (!isDesktopApp()) return;
+    const onFocus = () => void checkOutsideRef.current();
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, []);
+
   const scheduleSave = useCallback(() => {
     if (!entryRef.current || !canWrite(entryRef.current)) return;
     updateSaveState("unsaved");
     // With autosave off a change only marks the sheet unsaved; the user saves explicitly.
     if (!AUTOSAVE_ENABLED) return;
     if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
-    saveTimerRef.current = window.setTimeout(() => {
-      saveTimerRef.current = null;
-      void saveNowRef.current();
-    }, AUTOSAVE_DELAY_MS);
+    saveTimerRef.current = window.setTimeout(
+      () => {
+        saveTimerRef.current = null;
+        void saveNowRef.current();
+      },
+      entryRef.current.file ? FILE_RECOVERY_DELAY_MS : AUTOSAVE_DELAY_MS,
+    );
   }, [updateSaveState]);
   scheduleSaveRef.current = scheduleSave;
 
@@ -306,7 +710,7 @@ export function Editor() {
         storeRef.current = store;
       },
       onDirtyChange: handleGridDirty,
-      save: () => saveNowRef.current(),
+      save: () => saveNowRef.current(true),
       saving: saveState === "saving",
       unsaved: saveState === "draft",
       // A merge may bring a newer title.
@@ -322,7 +726,7 @@ export function Editor() {
   );
 
   const applyRemote = useCallback(
-    (remoteDoc: SheetDocument, event: Event) => {
+    (remoteDoc: SheetDocument, event: Event | null) => {
       const currentEntry = entryRef.current;
       if (!currentEntry) return;
       const activeId = storeRef.current?.root.activeSheetId;
@@ -335,18 +739,21 @@ export function Editor() {
       setSheetDocument(prepared);
       documentRef.current = prepared;
       setTitle(prepared.title);
-      lastEventAtRef.current = event.created_at * 1000;
-      lastEventIdRef.current = event.id;
+      if (event) {
+        lastEventAtRef.current = event.created_at * 1000;
+        lastEventIdRef.current = event.id;
+      }
       saveDocCache(currentEntry, prepared, {
-        savedAt: event.created_at * 1000,
-        eventCreatedAt: event.created_at * 1000,
-        eventId: event.id,
+        savedAt: event ? event.created_at * 1000 : Date.now(),
+        eventCreatedAt: event ? event.created_at * 1000 : undefined,
+        eventId: event?.id,
         pending: false,
       });
       dirtyRef.current = false;
       setDirty(false);
       updateSaveState(canWrite(currentEntry) ? "saved" : "readonly");
       setRemoteUpdate(null);
+      conflictRef.current = false;
       const referenced = collectReferencedPubkeys(prepared);
       if (referenced.length > 0) void profiles.ensureProfiles(referenced);
       window.setTimeout(() => {
@@ -357,13 +764,99 @@ export function Editor() {
     [profiles.ensureProfiles, toast, updateSaveState],
   );
 
+  /** A newer version than the edits here: offered in the banner, and nothing uploads until the user picks. */
+  const offerRemote = useCallback((update: RemoteUpdate) => {
+    conflictRef.current = true;
+    setRemoteUpdate(update);
+  }, []);
+
+  /**
+   * What the relays hold (loadDocument with `fresh`), for a sheet opened from this device's copy. The same version,
+   * or the same content: nothing changes. Another version: it replaces the copy if nothing was edited here, or is
+   * offered (the banner) if something was. Collaborative sheets also take the other writers' versions to merge.
+   * Resolves false when the relays couldn't confirm anything (they had nothing for a sheet that was saved before).
+   */
+  takeRefreshedRef.current = async (latest: LoadedDocument) => {
+    const currentEntry = entryRef.current;
+    if (!currentEntry) return false;
+    if (latest.versions?.length) {
+      const arrived = latest.versions;
+      setIncoming((list) => [...list, ...arrived.filter((v) => !list.some((known) => known.eventId === v.eventId))]);
+    }
+    const currentDoc = documentRef.current;
+    const current = currentDoc ? await buildCurrentWorkbook(currentDoc, currentDoc.updatedAt) : null;
+    if (!latest.event) {
+      // Nothing came back for a sheet this device has seen saved: a relay timeout, not proof there is nothing newer.
+      if (!isCollab(currentEntry) || latest.localOnly) return !lastEventIdRef.current;
+      // A collaborative sheet with versions by others but none of mine yet: the newest one is the document.
+      if (current && !sameContent(current, latest.doc) && !dirtyRef.current) applyRemote(latest.doc, null);
+      return true;
+    }
+    const event = latest.event;
+    if (event.id === lastEventIdRef.current) return true;
+    if (current && sameContent(current, latest.doc)) {
+      lastEventAtRef.current = Math.max(lastEventAtRef.current ?? 0, event.created_at * 1000);
+      lastEventIdRef.current = event.id;
+      return true;
+    }
+    // An older version than the one this copy came from changes nothing.
+    if (lastEventAtRef.current && event.created_at * 1000 < lastEventAtRef.current) return true;
+    if (!dirtyRef.current) applyRemote(latest.doc, event);
+    else offerRemote({ doc: latest.doc, event });
+    return true;
+  };
+
+  /**
+   * Checks the open sheet against the relays (a sheet opened from this device's copy, or one whose check failed).
+   * Uploads wait for it; once it has confirmed what the relays hold, edits waiting here are saved.
+   */
+  runCheckRef.current = async () => {
+    const checking = entryRef.current;
+    if (!checking || refreshingRef.current) return;
+    const gen = openGenRef.current;
+    refreshingRef.current = true;
+    remoteCheckRef.current = true;
+    let confirmed = false;
+    try {
+      const latest = await Promise.race([
+        library.loadDocument(checking, { fresh: true }),
+        new Promise<never>((_, reject) => window.setTimeout(() => reject(new Error("timeout")), CHECK_TIMEOUT_MS)),
+      ]);
+      if (gen !== openGenRef.current) return;
+      confirmed = await takeRefreshedRef.current(latest);
+    } catch {
+      // Offline, a relay or storage server not answering, a version this device can't read: not confirmed.
+    } finally {
+      if (gen === openGenRef.current) {
+        refreshingRef.current = false;
+        remoteCheckRef.current = false;
+        if (confirmed) verifiedRef.current = true;
+        const waiting = saveAfterRefreshRef.current;
+        saveAfterRefreshRef.current = false;
+        if (!confirmed) {
+          if (dirtyRef.current) updateSaveState("offline");
+        } else if (!conflictRef.current && (waiting || dirtyRef.current) && AUTOSAVE_ENABLED && canWrite(checking)) {
+          window.setTimeout(() => void saveNowRef.current(), 600);
+        }
+      }
+    }
+  };
+
   useEffect(() => {
     if (!entry) return;
     let cancelled = false;
+    // A check still running for the sheet opened before belongs to it, not to this one.
+    openGenRef.current += 1;
+    refreshingRef.current = false;
+    remoteCheckRef.current = false;
+    saveAfterRefreshRef.current = false;
+    verifiedRef.current = true;
+    conflictRef.current = false;
     setLoading(true);
     setError("");
     setTooLarge(null);
     setBigRoot(null);
+    setBigOpening(null);
     setRemoteUpdate(null);
     setSheetDocument(null);
     documentRef.current = null;
@@ -377,54 +870,82 @@ export function Editor() {
     }
 
     const currentEntry = entry;
-    library
-      .loadDocument(currentEntry)
-      .then((result) => {
-        if (cancelled) return;
-        const doc = result.doc;
-        setSheetDocument(doc);
-        documentRef.current = doc;
-        setTitle(doc.title);
-        setIncoming(result.versions ?? []);
-        lastEventAtRef.current = result.event
-          ? result.event.created_at * 1000
-          : currentEntry.lastEventAt;
-        lastEventIdRef.current = result.event?.id ?? currentEntry.lastEventId;
-        setLastSavedAt(doc.updatedAt);
-        const pending = !!result.pending;
-        dirtyRef.current = pending;
-        setDirty(pending);
-        updateSaveState(
-          currentEntry.draft
-            ? "draft"
-            : result.localOnly || pending
-              ? canWrite(currentEntry)
-                ? "offline"
-                : "readonly"
-              : canWrite(currentEntry)
-                ? "saved"
-                : "readonly",
-        );
-        setLoading(false);
-        const referenced = collectReferencedPubkeys(doc);
-        if (referenced.length > 0) void profiles.ensureProfiles(referenced);
-        if (currentEntry.source === "link" && auth.pubkey) library.addLinkEntry(currentEntry);
-        if (AUTOSAVE_ENABLED && pending && canWrite(currentEntry)) {
-          window.setTimeout(() => void saveNowRef.current(), 1200);
+    const show = (result: LoadedDocument) => {
+      const doc = result.doc;
+      setSheetDocument(doc);
+      documentRef.current = doc;
+      setTitle(doc.title);
+      setIncoming(result.versions ?? []);
+      lastEventAtRef.current = result.event
+        ? result.event.created_at * 1000
+        : (result.cached?.eventCreatedAt ?? currentEntry.lastEventAt);
+      lastEventIdRef.current = result.event?.id ?? result.cached?.eventId ?? currentEntry.lastEventId;
+      setLastSavedAt(doc.updatedAt);
+      const pending = !!result.pending;
+      dirtyRef.current = pending;
+      setDirty(pending);
+      updateSaveState(
+        currentEntry.file
+          ? pending
+            ? "unsaved"
+            : "saved"
+          : currentEntry.draft
+          ? "draft"
+          : result.localOnly || pending
+            ? canWrite(currentEntry)
+              ? "offline"
+              : "readonly"
+            : canWrite(currentEntry)
+              ? "saved"
+              : "readonly",
+      );
+      setLoading(false);
+      const referenced = collectReferencedPubkeys(doc);
+      if (referenced.length > 0) void profiles.ensureProfiles(referenced);
+      if (currentEntry.source === "link" && auth.pubkey) library.addLinkEntry(currentEntry);
+      void checkOutsideRef.current();
+    };
+    const failed = (err: unknown) => {
+      setTooLarge(err instanceof SheetTooLargeToOpenError ? err.size : null);
+      setBigRoot(err instanceof SheetTooLargeToOpenError ? (err.root ?? null) : null);
+      const reading = err instanceof SheetTooLargeToOpenError && currentEntry.file?.big ? openingFile(currentEntry.coordinate) : undefined;
+      setBigOpening(reading?.owns(err instanceof SheetTooLargeToOpenError ? err.root : null) ? reading : null);
+      if (err instanceof SheetTooLargeToOpenError && err.root) setTitle(err.root.title);
+      // A collaborative sheet opened in large-sheet mode merges the other writers' versions there.
+      if (err instanceof SheetTooLargeToOpenError && isCollab(currentEntry) && !currentEntry.file && !currentEntry.draft) {
+        void library.collabVersions(currentEntry).then((versions) => !cancelled && setIncoming(versions)).catch(() => {});
+      }
+      setError(err instanceof Error ? err.message : "Couldn't open this spreadsheet.");
+      setLoading(false);
+      // A big file on disk opens here too: it may have been changed outside the app.
+      if (currentEntry.file) void checkOutsideRef.current();
+    };
+    const saveIfPending = (pending: boolean) => {
+      if (AUTOSAVE_ENABLED && pending && canWrite(currentEntry)) {
+        window.setTimeout(() => void saveNowRef.current(), 1200);
+      }
+    };
+
+    void (async () => {
+      // A copy on this device opens at once, like a file; the relays are asked afterwards (below).
+      const cached = await library.loadCachedDocument(currentEntry).catch(() => null);
+      if (cancelled) return;
+      if (!cached) {
+        try {
+          const result = await library.loadDocument(currentEntry);
+          if (cancelled) return;
+          show(result);
+          saveIfPending(!!result.pending);
+        } catch (err) {
+          if (!cancelled) failed(err);
         }
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        setTooLarge(err instanceof SheetTooLargeToOpenError ? err.size : null);
-        setBigRoot(err instanceof SheetTooLargeToOpenError ? (err.root ?? null) : null);
-        if (err instanceof SheetTooLargeToOpenError && err.root) setTitle(err.root.title);
-        // A collaborative sheet opened in large-sheet mode merges the other writers' versions there.
-        if (err instanceof SheetTooLargeToOpenError && isCollab(currentEntry)) {
-          void library.collabVersions(currentEntry).then((versions) => !cancelled && setIncoming(versions)).catch(() => {});
-        }
-        setError(err instanceof Error ? err.message : "Couldn't open this spreadsheet.");
-        setLoading(false);
-      });
+        return;
+      }
+      // Uploads wait for the check: a save from a stale copy would replace a newer version saved elsewhere.
+      verifiedRef.current = false;
+      show(cached);
+      await runCheckRef.current();
+    })();
 
     return () => {
       cancelled = true;
@@ -432,8 +953,10 @@ export function Editor() {
   }, [
     auth.pubkey,
     entryKey,
+    reopenCount,
     library.addLinkEntry,
     library.loadDocument,
+    library.loadCachedDocument,
     profiles.ensureProfiles,
     updateSaveState,
   ]);
@@ -475,7 +998,7 @@ export function Editor() {
             return;
           }
           if (!dirtyRef.current) applyRemote(result.doc, result.event);
-          else setRemoteUpdate(result);
+          else offerRemote(result);
         })
         .catch(() => {})
         .finally(() => {
@@ -499,7 +1022,8 @@ export function Editor() {
     const onKeyDown = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
         event.preventDefault();
-        void saveNowRef.current();
+        if (event.shiftKey && entryRef.current?.file) void saveAsRef.current();
+        else void saveNowRef.current(true);
       }
     };
     window.addEventListener("beforeunload", onBeforeUnload);
@@ -516,17 +1040,21 @@ export function Editor() {
 
   useEffect(() => {
     return () => {
+      // The timer's save would run after the editor is gone, next to this one.
+      if (saveTimerRef.current) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
       const currentEntry = entryRef.current;
       const currentDoc = documentRef.current;
       if (currentEntry && canWrite(currentEntry) && dirtyRef.current && currentDoc) {
+        // Uploading needs a checked sheet with no newer version waiting for a choice; a file on this computer is
+        // saved only by the user. Either way the edits are kept on this device, and offered again on reopening.
+        const upload =
+          AUTOSAVE_ENABLED && !currentEntry.file && verifiedRef.current && !refreshingRef.current && !conflictRef.current;
         void buildCurrentWorkbook(currentDoc, Date.now()).then((built) => {
-          if (AUTOSAVE_ENABLED) {
-            void library.saveDocument(currentEntry, built).catch(() => {});
-          } else {
-            // No network save without the user's say-so: keep a local draft so leaving the page
-            // does not lose the edits (too-big drafts do not fit in local storage and are skipped).
-            saveDocCache(currentEntry, built, { pending: true });
-          }
+          if (upload) void library.saveDocument(currentEntry, built).catch(() => {});
+          else saveDocCache(currentEntry, built, { pending: true });
         });
       }
     };
@@ -752,7 +1280,7 @@ export function Editor() {
               {statusIcon[saveState]}
               <span>{saveLabel(saveState, lastSavedAt)}</span>
               {saveState === "offline" && (
-                <button type="button" className="sync-retry" onClick={() => void saveNow()}>
+                <button type="button" className="sync-retry" onClick={() => void saveNow(true)}>
                   Retry
                 </button>
               )}
@@ -764,7 +1292,11 @@ export function Editor() {
             className="btn btn-outline"
             onClick={() => {
               // A grant points at the published sheet, so a sheet that was never saved is saved first.
-              if (saveStateRef.current === "draft") void saveNow().then(() => saveStateRef.current === "saved" && setShareOpen(true));
+              if (entryRef.current?.file) {
+                toast("This sheet is a file on this computer. Move it to the cloud (in the ⋯ menu) to share it.", "info");
+                return;
+              }
+              if (saveStateRef.current === "draft") void saveNow(true).then(() => saveStateRef.current === "saved" && setShareOpen(true));
               else setShareOpen(true);
             }}
           >
@@ -782,15 +1314,69 @@ export function Editor() {
             {(close) => (
               <>
                 <MenuItem
-                  icon={<CloudUpload size={15} />}
-                  label="Save now"
+                  icon={entry.file ? <Save size={15} /> : <CloudUpload size={15} />}
+                  label={entry.file ? "Save" : "Save now"}
                   shortcut="⌘S"
                   disabled={!canEdit || saveState === "saving"}
                   onClick={() => {
                     close();
-                    void saveNow();
+                    void saveNow(true);
                   }}
                 />
+                {entry.file && (
+                  <>
+                    <MenuItem
+                      icon={<Save size={15} />}
+                      label="Save as…"
+                      shortcut="⇧⌘S"
+                      onClick={() => {
+                        close();
+                        void saveAs();
+                      }}
+                    />
+                    <MenuItem
+                      icon={entry.file.cloud ? <CloudOff size={15} /> : <CloudUpload size={15} />}
+                      label={entry.file.cloud ? "Stop uploading to my servers" : "Also upload to my servers"}
+                      onClick={() => {
+                        close();
+                        const on = !entry.file?.cloud;
+                        if (on && library.blossomServers.length === 0) {
+                          toast("Add a storage server first (Storage servers, on the home screen).", "error");
+                          return;
+                        }
+                        const updated = library.setFileCloud(entry, on);
+                        entryRef.current = updated;
+                        toast(
+                          on
+                            ? "Uploading this file to your servers. It's uploaded again after every save."
+                            : "This file isn't uploaded any more. The copy already on your servers stays.",
+                          "info",
+                        );
+                      }}
+                    />
+                    {!entry.file.cloud && (
+                      <MenuItem
+                        icon={<CloudUpload size={15} />}
+                        label="Move to the cloud"
+                        onClick={() => {
+                          close();
+                          void moveToCloud();
+                        }}
+                      />
+                    )}
+                  </>
+                )}
+                {isDesktopApp() && (entry.file || folderCopyOf(entry.coordinate)) && (
+                  <MenuItem
+                    icon={<FolderOpen size={15} />}
+                    label="Show in folder"
+                    onClick={() => {
+                      close();
+                      const path = entry.file?.path ?? folderCopyOf(entry.coordinate)?.path;
+                      if (path) void revealFile(path).catch(() => toast("That file isn't there any more.", "error"));
+                    }}
+                  />
+                )}
                 <MenuSeparator />
                 <MenuItem
                   icon={<FileSpreadsheet size={15} />}
@@ -862,6 +1448,25 @@ export function Editor() {
         </div>
       </header>
 
+      {outside && (
+        <div className="banner banner-info editor-banner">
+          <RefreshCw size={16} />
+          <span>
+            {outside.kind === "file"
+              ? dirty
+                ? "This file was changed outside Formstr Sheets, and you have unsaved changes here."
+                : "This file was changed outside Formstr Sheets."
+              : "This sheet's file in Documents › Formstr Sheets was changed outside the app."}
+          </span>
+          <button type="button" className="btn btn-outline btn-sm" onClick={() => void loadOutside(outside)}>
+            {outside.kind === "file" ? "Load the file" : "Load those changes"}
+          </button>
+          <button type="button" className="btn btn-ghost btn-sm" onClick={() => ignoreOutside(outside)}>
+            {outside.kind === "file" ? "Keep mine" : "Ignore"}
+          </button>
+        </div>
+      )}
+
       {remoteUpdate && (
         <div className="banner banner-info editor-banner">
           <RefreshCw size={16} />
@@ -878,7 +1483,8 @@ export function Editor() {
             className="btn btn-ghost btn-sm"
             onClick={() => {
               setRemoteUpdate(null);
-              if (dirtyRef.current) void saveNow();
+              conflictRef.current = false;
+              if (dirtyRef.current) void saveNow(true);
             }}
           >
             Keep mine
@@ -887,7 +1493,15 @@ export function Editor() {
       )}
 
       {error && bigRoot && entry ? (
-        <BigSheetView entry={entry} root={bigRoot} onStatus={setBigStatus} incoming={incoming} />
+        <BigSheetView
+          entry={entry}
+          root={bigRoot}
+          onStatus={setBigStatus}
+          incoming={incoming}
+          fileHandle={entry.file?.big ? bigFileRef : undefined}
+          opening={bigOpening ?? undefined}
+          onSaveFile={entry.file?.big ? () => void saveNowRef.current(true) : undefined}
+        />
       ) : error && tooLarge ? (
         <div className="editor-error editor-error-inline">
           <AlertTriangle size={24} />
@@ -948,6 +1562,12 @@ export function Editor() {
         <span>{auth.relays.length} relays</span>
         <span className="statusbar-dot" />
         <span>{dirty ? "Local changes pending" : "Up to date"}</span>
+        {entry.file?.cloud && (
+          <>
+            <span className="statusbar-dot" />
+            <CloudSyncLabel coordinate={entry.coordinate} onRetry={() => void library.syncFileToCloud(entry)} />
+          </>
+        )}
         <span className="statusbar-grow" />
         {entry.role === "owner" && <span>{entry.sharedWith.length} collaborator{entry.sharedWith.length === 1 ? "" : "s"}</span>}
         {entry.role !== "owner" && (
@@ -960,6 +1580,26 @@ export function Editor() {
       </footer>
 
       <ShareDialog open={shareOpen} onClose={() => setShareOpen(false)} entry={entry} onEntryChanged={(next) => navigate(sheetPath(next), { replace: true })} />
+      <Dialog
+        open={!!fileWarning}
+        onClose={() => fileWarning?.resolve(false)}
+        title="Save over this file?"
+        subtitle={entry.file?.path}
+        size="sm"
+        footer={
+          <div className="dialog-footer-actions dialog-footer-end">
+            <button type="button" className="btn btn-ghost" onClick={() => fileWarning?.resolve(false)}>
+              Cancel
+            </button>
+            <button type="button" className="btn btn-primary" onClick={() => fileWarning?.resolve(true)}>
+              <Save size={15} /> Save
+            </button>
+          </div>
+        }
+      >
+        <p className="dialog-copy">{fileWarning?.text}</p>
+      </Dialog>
+
       <Dialog
         open={deleteOpen}
         onClose={() => (deleting ? undefined : setDeleteOpen(false))}

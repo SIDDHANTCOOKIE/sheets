@@ -1,0 +1,52 @@
+[package]
+name = "formstr-sheets"
+version = "0.1.0"
+description = "Formstr Sheets: private, encrypted spreadsheets on Nostr"
+edition = "2021"
+rust-version = "1.77.2"
+
+[lib]
+name = "formstr_sheets_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-deep-link = "2"
+tauri-plugin-log = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+log = "0.4"
+# The relay cache (events and outbox), in place of the web build's IndexedDB.
+rusqlite = { version = "0.32", features = ["bundled"] }
+# Secret-bearing keys (accounts, sheet keys, writer keys) are encrypted at rest with a key from the OS keychain.
+chacha20poly1305 = "0.10"
+sha2 = "0.10"
+hex = "0.4"
+getrandom = "0.2"
+
+[target.'cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))'.dependencies]
+tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true

@@ -9,6 +9,8 @@ import {
 import type { Event, EventTemplate } from "nostr-tools";
 import { DEFAULT_RELAYS } from "./constants";
 import { signerInstance } from "./signerInstance";
+import { isDesktopApp } from "./storage/desktop";
+import { RELAY_WORKER_DESKTOP_NAME, serveRelayStorage } from "./storage/relayStorage";
 
 let started = false;
 let localRelayClient: LocalRelayClient | null = null;
@@ -23,8 +25,12 @@ export function bootstrapLocalRelay(): DataLayer {
   if (started) return getDataLayer();
   started = true;
 
+  // Desktop app: the worker's cache goes through the page to the app's files (see storage/relayStorage.ts).
+  const desktop = isDesktopApp();
+  if (desktop) serveRelayStorage();
   const worker = new Worker(new URL("../worker/relay.worker.ts", import.meta.url), {
     type: "module",
+    name: desktop ? RELAY_WORKER_DESKTOP_NAME : "relay",
   });
   const baseChannel: Channel = workerChannel(worker);
   const channel: Channel = {

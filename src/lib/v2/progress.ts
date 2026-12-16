@@ -22,6 +22,8 @@ export interface UploadProgress {
   blobsTotal: number;
   servers: string[];
   error?: string;
+  /** A file on this computer being opened or saved: nothing leaves the device, and the card says so. */
+  local?: { file: string; action: "opening" | "saving" };
 }
 
 type Listener = () => void;

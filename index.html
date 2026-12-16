@@ -13,7 +13,10 @@
     <script>
       (function () {
         try {
-          var t = localStorage.getItem("formstr-sheets:theme") || localStorage.getItem("formstr-sheets-theme");
+          // The desktop app sets __FORMSTR_THEME__ from its own files before this runs.
+          var t = window.__FORMSTR_DESKTOP__
+            ? window.__FORMSTR_THEME__
+            : localStorage.getItem("formstr-sheets:theme") || localStorage.getItem("formstr-sheets-theme");
           if (t !== "light" && t !== "dark") {
             t = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
           }

@@ -9,6 +9,9 @@ const here = (path: string) => fileURLToPath(new URL(path, import.meta.url));
 export default defineConfig({
   plugins: [react()],
   base: "/",
+  // The desktop app (pnpm desktop:dev) loads the dev server at a fixed port, and Tauri's own output shares the terminal.
+  clearScreen: false,
+  server: { port: 5173, strictPort: true, watch: { ignored: ["**/src-tauri/**"] } },
   // Several suites build real encrypted sheets; under a loaded machine 5 s is too tight.
   // The long random-operation (fuzz) suites take 5-20 minutes each: they run only with FUZZ=1 (pnpm test:fuzz).
   test: {

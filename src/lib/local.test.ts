@@ -37,18 +37,18 @@ describe("device copy of a sheet", () => {
     delete (globalThis as { localStorage?: Storage }).localStorage;
   });
 
-  it("stores and reads back a sheet that fits", () => {
+  it("stores and reads back a sheet that fits", async () => {
     expect(saveDocCache(entry, docWithText("hello"), { pending: true })).toBe(true);
-    const cached = loadDocCache(entry);
+    const cached = await loadDocCache(entry);
     expect(cached?.pending).toBe(true);
     expect(cached?.doc.sheets[0].cells["0:0"]?.value).toBe("hello");
   });
 
-  it("drops an older unsent copy when a newer, larger one cannot be stored", () => {
+  it("drops an older unsent copy when a newer, larger one cannot be stored", async () => {
     saveDocCache(entry, docWithText("old version"), { pending: true });
     // The sheet grew past the quota: the newer copy cannot be stored.
     expect(saveDocCache(entry, docWithText("x".repeat(50_000)), { pending: true })).toBe(false);
     // The stale "old version" must not survive to be loaded instead of the newer data.
-    expect(loadDocCache(entry)).toBeNull();
+    expect(await loadDocCache(entry)).toBeNull();
   });
 });

@@ -16,3 +16,6 @@ pnpm-debug.log*
 .vercel
 .env*
 dist-spike/
+
+# Desktop app
+release/

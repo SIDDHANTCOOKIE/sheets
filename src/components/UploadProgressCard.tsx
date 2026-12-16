@@ -15,7 +15,7 @@ export function UploadProgressCard() {
   }, [progress]);
 
   if (!progress) return null;
-  const { phase, tabs, bytesDone, bytesTotal, blobsDone, blobsTotal, servers } = progress;
+  const { phase, tabs, bytesDone, bytesTotal, blobsDone, blobsTotal, servers, local } = progress;
   const percent = phase === "done" ? 100 : bytesTotal > 0 ? Math.min(99, Math.floor((bytesDone / bytesTotal) * 100)) : 0;
   const busy = phase === "preparing" || phase === "uploading";
 
@@ -26,7 +26,9 @@ export function UploadProgressCard() {
           {phase === "done" ? <CheckCircle2 size={17} /> : phase === "error" ? <AlertCircle size={17} /> : <UploadCloud size={17} />}
         </span>
         <strong>
-          {phase === "done" ? "Upload complete" : phase === "error" ? "Upload failed" : phase === "preparing" ? "Preparing upload" : "Uploading to Blossom"}
+          {local
+            ? `${phase === "done" ? (local.action === "opening" ? "Opened" : "Saved") : phase === "error" ? (local.action === "opening" ? "Couldn't open" : "Couldn't save") : local.action === "opening" ? "Opening" : "Saving"} ${local.file}`
+            : phase === "done" ? "Upload complete" : phase === "error" ? "Upload failed" : phase === "preparing" ? "Preparing upload" : "Uploading to Blossom"}
         </strong>
         {!busy && (
           <button type="button" className="icon-btn" aria-label="Dismiss" onClick={() => uploadProgress.dismiss()}>
@@ -49,7 +51,7 @@ export function UploadProgressCard() {
       <div className="upload-bar" aria-hidden="true">
         <span className={phase === "error" ? "is-error" : ""} style={{ width: `${phase === "error" ? 100 : percent}%` }} />
       </div>
-      {(phase !== "error" || blobsTotal > 0) && (
+      {!local && (phase !== "error" || blobsTotal > 0) && (
       <div className="upload-card-meta">
         <span>
           {blobsTotal > 0 ? `${blobsDone} of ${blobsTotal} files` : "Nothing to send"}
@@ -71,7 +73,7 @@ export function UploadProgressCard() {
           ))}
         </ul>
       )}
-      {servers.length > 0 && (
+      {!local && servers.length > 0 && (
         <div className="upload-card-servers">
           {servers.length === 1 ? "Server" : `${servers.length} servers (${servers.length}x copies)`}: {servers.join(", ")}
         </div>

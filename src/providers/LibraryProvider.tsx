@@ -50,7 +50,7 @@ import {
 import { buildLiveEvent, readLiveEvent, roomOf, type LiveMessage, type LivePayload } from "../lib/collab/live";
 import { createWorkbookFromFortune } from "../lib/workbook";
 import { BlobUnavailableError, isSheetRootV2, NoStorageServerError, resolveChunks, SheetTooLargeToOpenError, type SheetRootV2 } from "../lib/v2/root";
-import { deleteBlobs, downloadTabBody, editKeySigner, mergeServers } from "../lib/v2/blossom";
+import { deleteBlobs, downloadTabBody, editKeySigner, mergeServers, uploadStaged, type StagedBlob } from "../lib/v2/blossom";
 import { BlobJanitor, holdsOfMemory, holdsOfRoot, loadPendingDeletes, savePendingDeletes, type BlobHold } from "../lib/v2/cleanup";
 import { uploadProgress } from "../lib/v2/progress";
 import { templateById } from "../lib/templates";
@@ -66,12 +66,14 @@ import {
   saveHiddenCoordinates,
   saveLibraryCache,
 } from "../lib/local";
+import { kvGetJson, kvSetJson } from "../lib/storage/kv";
 import { mergeRelays, randomId, toNpub } from "../lib/utils";
 import { encodeNKeys, decodeNKeys } from "../lib/nkeys";
 import type {
   Collaborator,
   LibraryEntry,
   LoadedDocument,
+  LocalFile,
   SheetDocument,
   SheetGrantPayload,
   SheetIndexPayload,
@@ -79,7 +81,40 @@ import type {
 } from "../lib/types";
 import type { FileSigner } from "@formstr/drive-sdk";
 import { useAuth, type ActiveSigner } from "./AuthProvider";
-import { publicOrigin } from "../lib/platform";
+import { publicOrigin, writeFileAt, type OpenedFile, wholeFile } from "../lib/platform";
+import {
+  bigWorkSettled,
+  loadBigLocal,
+  localHolds,
+  OpeningFile,
+  openingFile,
+  removeBigLocal,
+  saveBigLocal,
+  setOpeningFile,
+  trackBigWork,
+  type BigLocalState,
+} from "../lib/storage/bigLocal";
+import { dropLocalBlobs, LOCAL_ENV, localServer, readLocalBlob, sweepLocalBlobs } from "../lib/storage/localBlobs";
+import { readDocCopy, removeDocCopy, writeDocCopyNow } from "../lib/storage/docs";
+import {
+  cloudListedAs,
+  cloudUploadOwed,
+  keepLocalFiles,
+  listedEntry,
+  setCloudListedAs,
+  setCloudSyncStatus,
+  setCloudUploadOwed,
+} from "../lib/storage/cloudSync";
+
+/** A file's upload found a newer version stored meanwhile: the newer one is uploaded instead. */
+class UploadOutdated extends Error {}
+/** A file's upload was no longer wanted (the sheet was deleted, or uploading switched off) before it published. */
+class UploadDropped extends Error {}
+import { STREAM_IMPORT_MIN_BYTES } from "../lib/v2/streamImport";
+import type { ByteSource } from "../lib/xlsxStream/protocol";
+import { measureRoot } from "../lib/v2/root";
+import type { BlobRef } from "../lib/v2/root";
+import { removeFolderCopy, sheetOfFolderPath, writeFolderCopy } from "../lib/storage/sheetsFolder";
 import { BigSheetStore } from "../lib/v2/bigSheet";
 import { mergeVersion } from "../lib/collab/merge";
 import { parseRootV2, assertOpenable } from "../lib/v2/root";
@@ -118,12 +153,39 @@ interface LibraryContextValue {
   createSheet: (templateId: string, title: string) => Promise<LibraryEntry>;
   importDocument: (title: string, sheets: Sheet[]) => Promise<LibraryEntry>;
   /** Big xlsx: read in a worker, encrypted and uploaded chunk by chunk, never held in memory whole. */
-  importStreamed: (title: string, file: File, signal?: AbortSignal) => Promise<{ entry: LibraryEntry; dropped: string[] }>;
+  importStreamed: (title: string, file: File | ByteSource, signal?: AbortSignal) => Promise<{ entry: LibraryEntry; dropped: string[] }>;
   getEntry: (idOrCoordinate: string) => LibraryEntry | undefined;
   getEntryByNaddr: (naddr: string) => LibraryEntry | undefined;
   parseShareLink: (naddr: string, hash: string) => LibraryEntry | null;
   addLinkEntry: (entry: LibraryEntry) => void;
-  loadDocument: (entry: LibraryEntry) => Promise<LoadedDocument>;
+  /**
+   * Opens a sheet. `fresh`: always ask the relays and return their latest version (`event` null only when they
+   * have none), even when this device has newer or unsaved edits; nothing on this device is overwritten.
+   */
+  loadDocument: (entry: LibraryEntry, options?: { fresh?: boolean }) => Promise<LoadedDocument>;
+  /** This device's copy of a saved sheet, to show at once while loadDocument checks the relays. null without one. */
+  loadCachedDocument: (entry: LibraryEntry) => Promise<LoadedDocument | null>;
+  /**
+   * Desktop: opens a spreadsheet on disk to edit in place. A cloud sheet's copy in Documents/Formstr Sheets opens
+   * that sheet instead.
+   */
+  openLocalFile: (opened: OpenedFile, options?: { reload?: boolean; cloud?: boolean }) => Promise<LibraryEntry>;
+  /** Desktop: uploads a file kept on the user's servers too (LocalFile.cloud), in the background. */
+  syncFileToCloud: (entry: LibraryEntry) => Promise<void>;
+  /** Desktop: starts (and uploads now) or stops keeping a file on the user's servers too. */
+  setFileCloud: (entry: LibraryEntry, on: boolean) => LibraryEntry;
+  /** Desktop: writes a local-file sheet to its file, or to `path` (Save as), and returns the updated entry. */
+  saveLocalFile: (entry: LibraryEntry, document: SheetDocument, path?: string) => Promise<LibraryEntry>;
+  /** A local-file sheet becomes an ordinary sheet (a draft): its next save uploads it. The file stays as it is. */
+  moveFileToCloud: (entry: LibraryEntry) => LibraryEntry;
+  /** Records a local file's size and time as seen now (its outside changes were loaded, or set aside). */
+  noteLocalFile: (entry: LibraryEntry, stat: { size: number; modified: number }, path?: string) => LibraryEntry | undefined;
+  /** Desktop, big files: stores the open sheet's chunk list (and whether the file is behind it); old chunks go. */
+  storeBigFile: (entry: LibraryEntry, root: SheetRootV2, fileDirty: boolean, holds: string[], gen: number) => Promise<number>;
+  /** Desktop, big files: the stored state (whether edits made here are not in the file yet, and more). */
+  bigFileState: (entry: LibraryEntry) => Promise<BigLocalState | null>;
+  /** Desktop, big files: copies the chunks to the user's servers and publishes the sheet. The file stays. */
+  moveBigFileToCloud: (entry: LibraryEntry) => Promise<{ entry: LibraryEntry; root: SheetRootV2 }>;
   fetchRemoteDocument: (entry: LibraryEntry) => Promise<{ doc: SheetDocument; event: Event } | null>;
   saveDocument: (
     entry: LibraryEntry,
@@ -332,11 +394,7 @@ async function loadMetaEntries(
 
 /** Invitations already opened on this device, by gift-wrap id (opening one costs signer decryptions, often prompts). */
 function openedInvitations(pubkey: string): Record<string, { invitation: Invitation; sender: string; createdAt: number } | null> {
-  try {
-    return JSON.parse(localStorage.getItem(`formstr-sheets:invitations:${pubkey}`) ?? "{}");
-  } catch {
-    return {};
-  }
+  return kvGetJson(`formstr-sheets:invitations:${pubkey}`) ?? {};
 }
 
 /** Collaborative sheets shared with the user: NIP-59 invitations (the newest per sheet and sender counts). */
@@ -349,13 +407,8 @@ async function loadInvitationEntries(signer: ActiveSigner, pubkey: string, relay
     opened[wrap.id] = await unwrapInvitation(signer, wrap);
     learned = true;
   }
-  if (learned) {
-    try {
-      localStorage.setItem(`formstr-sheets:invitations:${pubkey}`, JSON.stringify(opened));
-    } catch {
-      // Storage full: they are opened again next time.
-    }
-  }
+  // Storage full: they are opened again next time.
+  if (learned) kvSetJson(`formstr-sheets:invitations:${pubkey}`, opened);
   const received = wraps.flatMap((wrap) => opened[wrap.id] ?? []);
   return latestInvitations(received).flatMap((item) => entryFromInvitation(item.invitation, item.sender, item.createdAt) ?? []);
 }
@@ -395,6 +448,23 @@ async function loadGrantEntries(
   }
   return entries;
 }
+
+/** Desktop: the largest spreadsheet opened to edit in place (bigger ones are imported as big sheets). */
+const LOCAL_FILE_MAX_BYTES = 25 * 1024 * 1024;
+
+/**
+ * Files edited in place without being held in memory (their rows live in chunks on this computer, see
+ * LocalFile.big): any .xlsx past the size the streaming import starts at, like NewSheetDialog's import, and
+ * every .csv. A CSV always goes this way because only this reader and writer keep the file as it was
+ * (its encoding, byte-order mark, separator, line endings and number text); the small-sheet path reads UTF-8
+ * with commas only, and saving from it would rewrite the file in that form.
+ */
+function isBigLocalFile(format: LocalFile["format"], size: number): boolean {
+  return format === "csv" || (format === "xlsx" && size > STREAM_IMPORT_MIN_BYTES);
+}
+
+/** Chunks sent per batch when a big file moves to the cloud (each up to 8 MB, read from disk just before). */
+const MOVE_BATCH = 8;
 
 export function LibraryProvider({ children }: { children: ReactNode }) {
   const { pubkey, signer, relays } = useAuth();
@@ -513,23 +583,14 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
   // Remembers a sheet's stored size on its library entry (shown on the dashboard card).
   const sizesRef = useRef(
     new Map<string, number>(
-      (() => {
-        try {
-          return Object.entries(JSON.parse(window.localStorage.getItem("formstr-sheets:sizes") ?? "{}") as Record<string, number>);
-        } catch {
-          return [];
-        }
-      })(),
+      Object.entries(kvGetJson<Record<string, number>>("formstr-sheets:sizes") ?? {}),
     ),
   );
   const noteSize = useCallback(
     (coordinate: string, bytes: number) => {
       sizesRef.current.set(coordinate, bytes);
-      try {
-        window.localStorage.setItem("formstr-sheets:sizes", JSON.stringify(Object.fromEntries(sizesRef.current)));
-      } catch {
-        // Sizes are a convenience; the card just shows none.
-      }
+      // Sizes are a convenience; if they can't be kept the card just shows none.
+      kvSetJson("formstr-sheets:sizes", Object.fromEntries(sizesRef.current));
       const current = entriesRef.current.find((item) => item.coordinate === coordinate);
       if (!current || current.storedBytes === bytes) return;
       replaceEntries(
@@ -617,10 +678,14 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
 
   const persistEntry = useCallback(
     async (entry: LibraryEntry, deleted = false) => {
-      if (!signer || !pubkey || entry.source === "grant" || entry.draft) return;
+      // A file on this computer is listed on the relays only once it has been uploaded to the user's servers, and
+      // then as the cloud sheet it is there: its path and file details stay on this device. It stays listed until it
+      // is deleted, also if uploading was switched off since.
+      if (!signer || !pubkey || entry.source === "grant") return;
+      if (entry.draft && !(entry.file && entry.lastEventId)) return;
       const payload: SheetMetaPayload = {
         version: 1,
-        entry,
+        entry: listedEntry(entry),
         ...(deleted ? { deleted: true } : {}),
       };
       const content = await signer.nip44Encrypt(pubkey, JSON.stringify(payload));
@@ -723,7 +788,10 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       const drafts = entriesRef.current.filter(
         (entry) => entry.draft && !indexEntries.some((owned) => owned.coordinate === entry.coordinate),
       );
-      const merged = [...drafts, ...indexEntries, ...grantEntries].sort(
+      // A file also kept on the user's servers is listed on the relays as its cloud sheet, without the file: on this
+      // device it stays the file (its path, and edits saved to it).
+      const listed = keepLocalFiles(indexEntries, entriesRef.current);
+      const merged = [...drafts, ...listed, ...grantEntries].sort(
         (a, b) => (b.lastOpenedAt ?? b.updatedAt) - (a.lastOpenedAt ?? a.updatedAt),
       );
       replaceEntries(merged);
@@ -815,7 +883,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
   );
 
   const importStreamed = useCallback(
-    async (title: string, file: File, signal?: AbortSignal): Promise<{ entry: LibraryEntry; dropped: string[] }> => {
+    async (title: string, file: File | ByteSource, signal?: AbortSignal): Promise<{ entry: LibraryEntry; dropped: string[] }> => {
       if (!signer || !pubkey) throw new Error("Please sign in first.");
       const servers = serversRef.current.length > 0 ? serversRef.current : await fetchServers();
       // Unticked servers are never uploaded to; every ticked one gets every blob.
@@ -824,6 +892,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       const id = randomId(12);
       const { root, summary } = await importXlsxToBlossom(file, {
         title,
+        format: /\.csv$/i.test(file.name) ? "csv" : "xlsx",
         servers: targets,
         replicas: targets.length,
         signer: signer ?? editKeySigner(keys.editKey),
@@ -1028,14 +1097,14 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
    * other writer's version comes along to be merged into it once it is open. Unsaved edits on this device stay on top.
    */
   const loadCollaborative = useCallback(
-    async (entry: LibraryEntry, local: ReturnType<typeof loadDocCache>): Promise<LoadedDocument> => {
+    async (entry: LibraryEntry, local: Awaited<ReturnType<typeof loadDocCache>>, fresh = false): Promise<LoadedDocument> => {
       const state = await fetchCollabState(mergeRelays(relays, entry.relayHints ?? []), entry);
       if (state.lockedOut && !entry.editKey) throw new Error("The owner removed your access to this sheet.");
       rostersRef.current.set(entry.coordinate, state.roster);
       rosterAtRef.current.set(entry.coordinate, Math.max(rosterAtRef.current.get(entry.coordinate) ?? 0, state.rosterAt));
       const mine = myAuthor(entry);
       const own = state.versions.find((version) => version.author === mine);
-      if (local?.pending || (local && state.versions.length === 0)) {
+      if ((local?.pending && !(fresh && state.versions.length > 0)) || (local && state.versions.length === 0)) {
         return { doc: local.doc, event: own?.event ?? null, localOnly: state.versions.length === 0, pending: !!local.pending, versions: state.versions.filter((v) => v !== own).map(theirVersion) };
       }
       if (state.versions.length === 0) throw new Error("This sheet has no saved data yet.");
@@ -1093,15 +1162,32 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
   );
 
   const loadDocument = useCallback(
-    async (entry: LibraryEntry): Promise<LoadedDocument> => {
-      const local = loadDocCache(entry);
+    async (entry: LibraryEntry, options: { fresh?: boolean } = {}): Promise<LoadedDocument> => {
+      const fresh = !!options.fresh;
+      // A big file on this computer opens in the big-sheet view, from its chunks here.
+      if (entry.file?.big) {
+        // Still being read: the sheet opens on the rows read so far.
+        const reading = openingFile(entry.coordinate);
+        if (reading && !reading.final) {
+          if (reading.error) throw new Error(reading.error);
+          if (reading.root) throw new SheetTooLargeToOpenError(measureRoot(reading.root), reading.root);
+        }
+        // A sheet just closed may still be storing its edits: open what it stores, not what was there before.
+        await bigWorkSettled(entry.coordinate);
+        const state = await loadBigLocal(entry.coordinate);
+        if (!state) throw new Error("This file's working copy is gone. Open the file again.");
+        throw new SheetTooLargeToOpenError(measureRoot(state.root), state.root);
+      }
+      const local = await loadDocCache(entry);
       // Never saved: this device's copy is the only one, so there is nothing to ask the relays for.
       if (entry.draft) {
         if (!local) throw new Error("This sheet was never saved, and its copy on this device is gone.");
-        return { doc: local.doc, event: null, localOnly: true, pending: false };
+        // A file on this computer: a recovery copy holds edits not yet written to the file, so it opens as unsaved
+        // and Ctrl+S writes them. (Other drafts have no file to write, so "pending" means nothing for them.)
+        return { doc: local.doc, event: null, localOnly: true, pending: !!entry.file && !!local.pending };
       }
-      if (isCollab(entry)) return loadCollaborative(entry, local);
-      if (local?.pending && Date.now() - local.savedAt < 15_000) {
+      if (isCollab(entry)) return loadCollaborative(entry, local, fresh);
+      if (!fresh && local?.pending && Date.now() - local.savedAt < 15_000) {
         return { doc: local.doc, event: null, localOnly: true, pending: true };
       }
       const event = await fetchLatestEvent(
@@ -1113,6 +1199,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       if (event) {
         const remoteTime = event.created_at * 1000;
         if (
+          !fresh &&
           local &&
           (local.pending ||
             (local.savedAt > remoteTime && local.doc.updatedAt >= remoteTime))
@@ -1154,7 +1241,9 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
           );
           replaceEntries(next);
         }
-        saveDocCache(entry, remoteDocument, {
+        if (!fresh) void writeFolderCopy(entry.coordinate, remoteDocument).catch(() => {});
+        // Checking (fresh): this device's copy, maybe with unsaved edits, is the caller's to replace or keep.
+        if (!fresh) saveDocCache(entry, remoteDocument, {
           savedAt: remoteTime,
           eventCreatedAt: remoteTime,
           eventId: event.id,
@@ -1169,6 +1258,464 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       throw new Error("This sheet has no saved data yet.");
     },
     [loadCollaborative, relays, replaceEntries, reuseFor],
+  );
+
+  const loadCachedDocument = useCallback(async (entry: LibraryEntry): Promise<LoadedDocument | null> => {
+    // Drafts already open from the device alone (loadDocument), with nothing to check afterwards.
+    if (entry.draft) return null;
+    const local = await loadDocCache(entry).catch(() => null);
+    if (!local) return null;
+    return {
+      doc: local.doc,
+      event: null,
+      localOnly: false,
+      pending: !!local.pending,
+      cached: { eventId: local.eventId, eventCreatedAt: local.eventCreatedAt },
+    };
+  }, []);
+
+  /** Big files being read, by path: opening the same file twice at once reads it once. */
+  const openingBigRef = useRef(new Map<string, Promise<LibraryEntry>>());
+  /** syncFileToCloud, defined further down (the file functions here start uploads after they write). */
+  const syncFileToCloudRef = useRef<(entry: LibraryEntry) => Promise<void>>(async () => {});
+  const afterFileChange = (entry: LibraryEntry | undefined) => {
+    if (entry?.file?.cloud) void syncFileToCloudRef.current(entry);
+  };
+
+  /**
+   * Reads a big file into chunks on this computer, a piece at a time (memory stays flat however big the file is),
+   * and lists it. An entry already listed for the file keeps its keys and id; its old chunks go once the new ones
+   * are stored.
+   */
+  const openBigLocalFile = useCallback(
+    (
+      opened: OpenedFile,
+      path: string,
+      name: string,
+      format: LocalFile["format"],
+      existing: LibraryEntry | undefined,
+      instant: boolean,
+    ): Promise<LibraryEntry> => {
+      const running = openingBigRef.current.get(path);
+      if (running) {
+        // Read again while the first read is still going: that read's sheet isn't whole yet, so it can't be replaced.
+        if (!instant) return Promise.reject(new Error("The file is still being read. Try again once it has opened."));
+        return running;
+      }
+      let whole: Promise<unknown> = Promise.resolve();
+      const job = (async () => {
+        if (!pubkey) throw new Error("Please sign in first.");
+        const keys = existing?.editKey
+          ? { editKey: existing.editKey, editPubkey: existing.editPubkey, viewKey: existing.viewKey }
+          : generateDocKeys();
+        const id = existing?.id ?? randomId(12);
+        const coordinate = existing?.coordinate ?? coordinateFor(keys.editPubkey, id);
+        if (existing) await bigWorkSettled(coordinate);
+        const previous = existing?.file?.big ? await loadBigLocal(coordinate) : null;
+
+        // Shown at once (instant): the sheet opens on the first rows read and fills in while the rest is read.
+        const reading = new OpeningFile();
+        let firstRows: (root: SheetRootV2) => void = () => {};
+        const first = new Promise<SheetRootV2>((resolve) => (firstRows = resolve));
+        const importing = (async () => {
+          let root: SheetRootV2;
+          try {
+            let csv: BigLocalState["csv"];
+            let previews: string[];
+            ({ root, summary: { csv }, previews } = await importXlsxToBlossom(opened.source, {
+              title: name,
+              servers: [localServer(id)],
+              replicas: 1,
+              signer: editKeySigner(keys.editKey),
+              env: LOCAL_ENV,
+              uploadEach: true,
+              localFile: opened.name,
+              format: format === "csv" ? "csv" : "xlsx",
+              signal: reading.controller.signal,
+              onProgress: (progress) => {
+                uploadProgress.report(progress);
+                if (progress.bytesTotal) reading.progress(progress.bytesDone, progress.bytesTotal);
+              },
+              onPartial: instant
+                ? (partial) => {
+                    reading.partial(partial);
+                    firstRows(partial);
+                  }
+                : undefined,
+            }));
+            // Nothing may have stored meanwhile (the open sheet is paused while its file is read again): if something
+            // did, its state is newer than this read's starting point, and storing over it would lose it.
+            await bigWorkSettled(coordinate);
+            const now = existing ? await loadBigLocal(coordinate) : null;
+            if ((now?.gen ?? 0) !== (previous?.gen ?? 0)) throw new Error("The sheet changed while the file was being read. Try again.");
+            // The previews stay until the next store: the open sheet may still be reading one when this lands.
+            const keep = [...(await localHolds(root)), ...previews];
+            await saveBigLocal(id, coordinate, { root, fileDirty: false, savedAt: Date.now(), gen: (previous?.gen ?? 0) + 1, csv }, keep);
+          } catch (error) {
+            // Whatever this read stored goes; the sheet as it was (if any) stays whole. The clean-up is finished before
+            // anyone can store again, so it can't delete their new chunks.
+            await trackBigWork(
+              coordinate,
+              previous
+                ? localHolds(previous.root).then((keep) => sweepLocalBlobs(id, keep)).then(() => 0)
+                : dropLocalBlobs(id).then(() => 0),
+            ).catch(() => {});
+            reading.fail(reading.controller.signal.aborted ? "Opening the file was cancelled." : error instanceof Error ? error.message : String(error));
+            // The open sheet has been told; opening it again later serves what is stored (the sheet as it was).
+            if (openingFile(coordinate) === reading) setOpeningFile(coordinate, null);
+            throw error;
+          }
+          reading.finish(root);
+          return root;
+        })();
+        reading.settled = importing.then(
+          () => {},
+          () => {},
+        );
+        whole = reading.settled;
+        if (instant) setOpeningFile(coordinate, reading);
+        // The first rows, or the whole file if it was read before any were ready (or not instant).
+        await (instant ? Promise.race([first, importing]) : importing);
+
+        const now = Date.now();
+        const file: LocalFile = {
+          path,
+          format,
+          size: opened.stat?.size ?? opened.size,
+          modified: opened.stat?.modified ?? 0,
+          big: true,
+          ...(existing?.file?.cloud ? { cloud: true } : {}),
+        };
+        let entry: LibraryEntry;
+        if (existing) {
+          // A sheet that was small until now keeps its copy until the file has been read whole: if the read fails,
+          // it goes back to that copy (see importing.catch below).
+          if (!existing.file?.big) void importing.then(() => removeDocCache(existing), () => {});
+          entry = { ...existing, title: name, file, draft: true, updatedAt: now };
+        } else {
+          const ownerProfile = profileFor(pubkey);
+          entry = {
+            id,
+            coordinate,
+            editPubkey: keys.editPubkey,
+            viewKey: keys.viewKey,
+            editKey: keys.editKey,
+            title: name,
+            role: "owner",
+            ownerPubkey: pubkey,
+            ownerName: ownerProfile?.displayName || ownerProfile?.name,
+            ownerPicture: ownerProfile?.picture,
+            createdAt: now,
+            updatedAt: now,
+            sharedWith: [],
+            template: "file",
+            color: "#1F7A4D",
+            relayHints: relays.slice(0, 3),
+            source: "owned",
+            draft: true,
+            file,
+            collab: { epoch: 1, viewKeys: { "1": keys.viewKey } },
+          };
+        }
+        replaceEntries([entry, ...entriesRef.current.filter((item) => item.coordinate !== entry.coordinate)]);
+        // A read that fails after the sheet was shown: a new file leaves the library again (its chunks are already
+        // gone); a file already listed goes back to the file it was read from (so a later open compares against that).
+        void importing.catch(() => {
+          if (!existing) {
+            replaceEntries(entriesRef.current.filter((item) => item.coordinate !== coordinate));
+            return;
+          }
+          replaceEntries(
+            entriesRef.current.map((item) => (item.coordinate === coordinate ? { ...item, file: existing.file, title: existing.title } : item)),
+          );
+        });
+        return entry;
+      })();
+      openingBigRef.current.set(path, job);
+      // The same file asked for again while it is still being read gets the same sheet.
+      void job
+        .then(() => whole)
+        .finally(() => openingBigRef.current.delete(path))
+        .catch(() => {});
+      return job;
+    },
+    [profileFor, pubkey, relays, replaceEntries],
+  );
+
+  const openLocalFileNow = useCallback(
+    async (opened: OpenedFile, options: { reload?: boolean } = {}): Promise<LibraryEntry> => {
+      const path = opened.path;
+      if (!path) throw new Error("This file can only be imported.");
+      const folderSheet = sheetOfFolderPath(path);
+      const cloud = folderSheet ? entriesRef.current.find((item) => item.coordinate === folderSheet) : undefined;
+      if (cloud) return cloud;
+      const existing = entriesRef.current.find((item) => item.file && item.file.path === path);
+      const stat = opened.stat;
+      const unchanged =
+        !!existing?.file && !!stat && existing.file.size === stat.size && existing.file.modified === stat.modified;
+      if (existing?.file?.big) {
+        // A copy that can't be read stops here: reading the file again would replace edits not written to it yet.
+        const state = await loadBigLocal(existing.coordinate);
+        // As for small files: unchanged on disk, or edited here and not written yet, this computer's copy is opened.
+        if (state && !options.reload && (unchanged || state.fileDirty)) {
+          const touched = { ...existing, updatedAt: Date.now() };
+          replaceEntries([touched, ...entriesRef.current.filter((item) => item.coordinate !== existing.coordinate)]);
+          return touched;
+        }
+      } else if (existing) {
+        const local = await loadDocCache(existing);
+        // Unchanged on disk: this device's copy is the file, already read. Unsaved edits made here also win:
+        // the editor shows the file as having unsaved changes, and saving writes them. (A CSV read by an earlier
+        // version as a small sheet is read again the careful way, unless it holds edits not written yet.)
+        const nowBig = isBigLocalFile(existing.file?.format ?? "xlsx", opened.size);
+        if (local && !options.reload && ((unchanged && !nowBig) || local.pending)) {
+          const touched = { ...existing, updatedAt: Date.now() };
+          replaceEntries([touched, ...entriesRef.current.filter((item) => item.coordinate !== existing.coordinate)]);
+          return touched;
+        }
+      }
+      const name = opened.name.replace(/\.(xlsx|xls|csv)$/i, "") || "Untitled";
+      const format: LocalFile["format"] = /\.csv$/i.test(path) ? "csv" : /\.xls$/i.test(path) ? "xls" : "xlsx";
+      // Big files are never read whole: their rows go into chunks on this computer as the file is read.
+      // Opened from the library: the sheet shows the first rows at once. Read again from the open sheet: it waits.
+      if (isBigLocalFile(format, opened.size)) return openBigLocalFile(opened, path, name, format, existing, !options.reload);
+      if (opened.size > LOCAL_FILE_MAX_BYTES) {
+        throw new Error("Old .xls files this big can't be opened in place. Save it as .xlsx in Excel first.");
+      }
+      const { parseSpreadsheetFile } = await import("../lib/xlsx");
+      const imported = await parseSpreadsheetFile(await wholeFile(opened), name);
+      if (imported.sheets.length === 0) throw new Error("This file has no worksheets.");
+      const document: SheetDocument = { ...createWorkbookFromFortune(name, imported.sheets), title: name };
+      const file: LocalFile = {
+        path,
+        format,
+        size: stat?.size ?? opened.size,
+        modified: stat?.modified ?? 0,
+        ...(existing?.file?.cloud ? { cloud: true } : {}),
+      };
+      if (existing?.file?.big) {
+        // The file shrank below the big-file size: its chunks are no longer needed.
+        removeBigLocal(existing.coordinate);
+        void dropLocalBlobs(existing.id).catch(() => {});
+      }
+      if (existing) {
+        const updated: LibraryEntry = { ...existing, title: name, file, updatedAt: Date.now() };
+        saveDocCache(updated, { ...document, createdAt: existing.createdAt }, { savedAt: Date.now(), pending: false });
+        replaceEntries([updated, ...entriesRef.current.filter((item) => item.coordinate !== existing.coordinate)]);
+        return updated;
+      }
+      const created = await createFromDocument(name, document, "file", "#1F7A4D");
+      const entry: LibraryEntry = { ...created, file };
+      replaceEntries([entry, ...entriesRef.current.filter((item) => item.coordinate !== entry.coordinate)]);
+      return entry;
+    },
+    [createFromDocument, openBigLocalFile, replaceEntries],
+  );
+
+  /**
+   * Opens a file in place (openLocalFileNow). With `cloud`, it is also kept on the user's storage servers from now
+   * on: the upload starts in the background, once the file has been read, while the sheet is already open. A file
+   * already kept there uploads again if it was read anew (changed on disk) or an earlier upload didn't finish.
+   */
+  const openLocalFile = useCallback(
+    async (opened: OpenedFile, options: { reload?: boolean; cloud?: boolean } = {}): Promise<LibraryEntry> => {
+      const before = entriesRef.current.find((item) => item.file && item.file.path === opened.path)?.file;
+      const entry = await openLocalFileNow(opened, options);
+      if (!entry.file) return entry;
+      // The switch applies to files opened anew: a file already listed keeps its own choice (one switched off stays off).
+      if (options.cloud && !before && !entry.file.cloud) {
+        const updated: LibraryEntry = { ...entry, file: { ...entry.file, cloud: true } };
+        replaceEntries(entriesRef.current.map((item) => (item.coordinate === updated.coordinate ? updated : item)));
+        void syncFileToCloudRef.current(updated);
+        return updated;
+      }
+      const readAgain = !before || before.size !== entry.file.size || before.modified !== entry.file.modified || !!options.reload;
+      if (entry.file.cloud && (readAgain || cloudUploadOwed(entry.coordinate))) void syncFileToCloudRef.current(entry);
+      return entry;
+    },
+    [openLocalFileNow, replaceEntries],
+  );
+
+  const saveLocalFile = useCallback(
+    async (entry: LibraryEntry, document: SheetDocument, path?: string): Promise<LibraryEntry> => {
+      const current = entriesRef.current.find((item) => item.coordinate === entry.coordinate) ?? entry;
+      const target = path ?? current.file?.path;
+      if (!target) throw new Error("This sheet isn't a file on this computer.");
+      if (/\.xls$/i.test(target)) throw new Error("Old .xls files can't be written. Use Save as to save it as .xlsx.");
+      const format: LocalFile["format"] = /\.csv$/i.test(target) ? "csv" : "xlsx";
+      const { csvBlob, xlsxBlob } = await import("../lib/xlsx");
+      let blob: Blob;
+      if (format === "csv") {
+        const csv = csvBlob(document);
+        if (!csv) throw new Error("There is nothing to save.");
+        blob = csv.blob;
+      } else {
+        blob = await xlsxBlob(document);
+      }
+      const stat = await writeFileAt(target, blob);
+      const name = target.split(/[\\/]/).pop()?.replace(/\.(xlsx|csv)$/i, "") || document.title;
+      const updated: LibraryEntry = {
+        ...current,
+        title: name,
+        draft: true,
+        file: { path: target, format, ...stat, ...(current.file?.cloud ? { cloud: true } : {}) },
+        updatedAt: Date.now(),
+      };
+      saveDocCache(updated, { ...document, title: name }, { savedAt: Date.now(), pending: false });
+      replaceEntries(entriesRef.current.map((item) => (item.coordinate === updated.coordinate ? updated : item)));
+      afterFileChange(updated);
+      return updated;
+    },
+    [replaceEntries],
+  );
+
+  const noteLocalFile = useCallback(
+    (entry: LibraryEntry, stat: { size: number; modified: number }, path?: string) => {
+      // With `path`: the sheet was saved as another file (Save as), and continues in that one.
+      const moved = (item: LibraryEntry): LibraryEntry => {
+        if (!item.file) return item;
+        if (!path) return { ...item, file: { ...item.file, size: stat.size, modified: stat.modified } };
+        const format: LocalFile["format"] = /\.csv$/i.test(path) ? "csv" : "xlsx";
+        const title = path.split(/[\\/]/).pop()?.replace(/\.(xlsx|csv)$/i, "") || item.title;
+        return { ...item, title, updatedAt: Date.now(), file: { ...item.file, path, format, size: stat.size, modified: stat.modified } };
+      };
+      replaceEntries(entriesRef.current.map((item) => (item.coordinate === entry.coordinate ? moved(item) : item)));
+      const updated = entriesRef.current.find((item) => item.coordinate === entry.coordinate);
+      // The file was written (Ctrl+S, Save as) or read again: a file kept on the servers too uploads the new version.
+      afterFileChange(updated);
+      return updated;
+    },
+    [replaceEntries],
+  );
+
+  /**
+   * A big file's state as the open sheet has it: its chunk list, and whether the file is behind it. The chunks the
+   * list no longer uses are deleted once it is on disk (`holds`: the ones it uses, when the caller knows them).
+   */
+  const storeBigFile = useCallback(
+    async (entry: LibraryEntry, root: SheetRootV2, fileDirty: boolean, holds: string[], gen: number): Promise<number> => {
+      const stored = await loadBigLocal(entry.coordinate);
+      // Removed from the list meanwhile: nothing may come back for it.
+      if (!stored) {
+        void dropLocalBlobs(entry.id).catch(() => {});
+        throw new Error("This file isn't in your list any more. Open it again to keep editing.");
+      }
+      // Stored since this sheet read it (the file was read again, or another view stored): don't store over that.
+      if (stored.gen !== gen) throw new Error("This file was changed since this sheet opened it. Open it again to keep editing.");
+      const next = gen + 1;
+      await saveBigLocal(entry.id, entry.coordinate, { ...stored, root, fileDirty, savedAt: Date.now(), gen: next }, holds);
+      return next;
+    },
+    [],
+  );
+
+  /** A big file's stored state (its chunk list, whether the file is behind it, its CSV dialect, its generation). */
+  const bigFileState = useCallback(async (entry: LibraryEntry) => {
+    await bigWorkSettled(entry.coordinate);
+    // A failed read throws: read as "no state", a CSV would be written without its dialect.
+    return loadBigLocal(entry.coordinate);
+  }, []);
+
+  /**
+   * A big file becomes a cloud sheet: its encrypted chunks are copied as they are to the user's servers, a batch at
+   * a time, and its root is published. Then its chunks here go. The file on disk stays as it is.
+   */
+  const moveBigFileToCloud = useCallback(
+    async (entry: LibraryEntry): Promise<{ entry: LibraryEntry; root: SheetRootV2 }> => {
+      const current = entriesRef.current.find((item) => item.coordinate === entry.coordinate) ?? entry;
+      if (!current.editKey) throw new Error("You can only view this sheet.");
+      const state = await loadBigLocal(current.coordinate);
+      if (!state) throw new Error("This file's working copy is gone. Open the file again.");
+      const servers = serversRef.current.length > 0 ? serversRef.current : await fetchServers();
+      const targets = servers.filter((url) => !prefsRef.current.off.includes(url));
+      if (targets.length === 0) throw new NoStorageServerError();
+      const holds = await localHolds(state.root);
+      const holders = new Set<string>(targets);
+      const fileName = current.file?.path.split(/[\\/]/).pop() ?? current.title;
+      try {
+        for (let from = 0; from < holds.length; from += MOVE_BATCH) {
+          const batch: StagedBlob[] = await Promise.all(
+            holds.slice(from, from + MOVE_BATCH).map(async (x) => {
+              const bytes = await readLocalBlob(current.id, x);
+              // Only the hash and size matter for sending: the chunk is sent exactly as it is stored.
+              const ref: BlobRef = { x, n: bytes.byteLength, k: "", p: 0, c: 0, h: "" };
+              return { ref, blob: new Blob([bytes]) };
+            }),
+          );
+          uploadProgress.report({
+            phase: "uploading",
+            message: `Copying ${fileName} to your servers…`,
+            tabs: [],
+            bytesDone: 0,
+            bytesTotal: 0,
+            blobsDone: from,
+            blobsTotal: holds.length,
+            servers: targets,
+          });
+          const sent = await uploadStaged(batch, {
+            servers: targets,
+            replicas: targets.length,
+            signer: editKeySigner(current.editKey),
+            fallbackSigner: signer ?? undefined,
+          });
+          // Every chunk must reach at least one server; a server that took none of a batch is dropped from the list.
+          for (const server of targets) if (!sent.every((blob) => blob.servers.includes(server))) holders.delete(server);
+        }
+        if (holders.size === 0) throw new Error("No server took every part of the file. Nothing was moved.");
+        const root: SheetRootV2 = { ...state.root, servers: [...holders] };
+        const { file: _file, draft: _draft, ...rest } = current;
+        void _file;
+        void _draft;
+        const moved: LibraryEntry = { ...rest, template: current.template === "file" ? "import" : current.template };
+        replaceEntries(entriesRef.current.map((item) => (item.coordinate === moved.coordinate ? moved : item)));
+        try {
+          await publishBigRoot(moved, root);
+        } catch (error) {
+          replaceEntries(entriesRef.current.map((item) => (item.coordinate === current.coordinate ? current : item)));
+          throw error;
+        }
+        uploadProgress.report({
+          phase: "done",
+          message: "The sheet is in the cloud now. The file on this computer is unchanged.",
+          tabs: [],
+          bytesDone: 0,
+          bytesTotal: 0,
+          blobsDone: holds.length,
+          blobsTotal: holds.length,
+          servers: [...holders],
+        });
+        const published = entriesRef.current.find((item) => item.coordinate === moved.coordinate) ?? moved;
+        void persistEntry(published).catch(() => setError("The sheet is saved, but its library entry didn't reach a relay."));
+        removeBigLocal(current.coordinate);
+        void dropLocalBlobs(current.id).catch(() => {});
+        return { entry: published, root };
+      } catch (error) {
+        uploadProgress.report({
+          phase: "error",
+          message: "The file was not moved.",
+          error: error instanceof Error ? error.message : String(error),
+          tabs: [],
+          bytesDone: 0,
+          bytesTotal: 0,
+          blobsDone: 0,
+          blobsTotal: holds.length,
+          servers: targets,
+        });
+        throw error;
+      }
+    },
+    [fetchServers, persistEntry, publishBigRoot, replaceEntries, signer],
+  );
+
+  const moveFileToCloud = useCallback(
+    (entry: LibraryEntry): LibraryEntry => {
+      const current = entriesRef.current.find((item) => item.coordinate === entry.coordinate) ?? entry;
+      const { file: _file, ...rest } = current;
+      const moved: LibraryEntry = { ...rest, draft: true, template: current.template === "file" ? "import" : current.template };
+      replaceEntries(entriesRef.current.map((item) => (item.coordinate === moved.coordinate ? moved : item)));
+      return moved;
+    },
+    [replaceEntries],
   );
 
   const fetchRemoteDocument = useCallback(
@@ -1237,6 +1784,10 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
   const saveDocument = useCallback(
     async (entry: LibraryEntry, document: SheetDocument) => {
       if (!canWrite(entry)) throw new Error("You have view-only access to this sheet.");
+      // A file on this computer is saved to its file (saveLocalFile), never uploaded by mistake.
+      if ((entriesRef.current.find((item) => item.coordinate === entry.coordinate) ?? entry).file) {
+        throw new Error("This sheet is a file on this computer. Move it to the cloud first.");
+      }
       const writer = isCollab(entry) ? await writerFor(entry, signer) : null;
       let before = holdsOfMemory(reuseFor(entry.coordinate));
       // Opened from this device's copy: which files the published version uses is not known yet. Read them from
@@ -1281,6 +1832,8 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
           pending: false,
         });
         void cleanUpAfterSave(entry, before, nextDocument.sheets.map((sheet) => sheet.id)).catch(() => {});
+        // Desktop: the sheet's .xlsx copy in Documents/Formstr Sheets follows every save.
+        void writeFolderCopy(entry.coordinate, nextDocument).catch(() => {});
         const wasDraft = entriesRef.current.find((item) => item.coordinate === entry.coordinate)?.draft ?? entry.draft;
         const next = entriesRef.current.map((item) =>
           item.coordinate === entry.coordinate
@@ -1324,6 +1877,208 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       }
     },
     [buildEvent, cleanUpAfterSave, persistEntry, publishedHolds, relays, replaceEntries, reuseFor],
+  );
+
+  /**
+   * Desktop: uploads a file that is also kept on the user's servers (LocalFile.cloud) as its cloud sheet, from what
+   * this device has stored for it: the device copy of a small file, the chunks of a big one. The file itself is not
+   * read. Runs in the background; screens follow it through lib/storage/cloudSync.ts.
+   */
+  const syncOnce = useCallback(
+    async (coordinate: string): Promise<"done" | "again"> => {
+      const current = entriesRef.current.find((item) => item.coordinate === coordinate);
+      if (!current?.file?.cloud) return "done";
+      /** Still wanted right before anything is published: not deleted or switched off meanwhile. */
+      const stillWanted = () => {
+        const now = entriesRef.current.find((item) => item.coordinate === coordinate);
+        if (!now?.file?.cloud) throw new UploadDropped();
+        return now;
+      };
+      const fileName = current.file.path.split(/[\\/]/).pop() ?? current.title;
+      setCloudUploadOwed(coordinate, true);
+      setCloudSyncStatus(coordinate, { state: "uploading" });
+      try {
+        if (!current.editKey) throw new Error("You can only view this sheet.");
+        if (!signer) throw new Error("Sign in to upload this file to your storage servers.");
+        const servers = serversRef.current.length > 0 ? serversRef.current : await fetchServers();
+        const targets = servers.filter((url) => !prefsRef.current.off.includes(url));
+        if (targets.length === 0) throw new NoStorageServerError();
+
+        if (current.file.big) {
+          // A file still being read uploads once it has been read whole (the sheet shows and fills in meanwhile).
+          const reading = openingFile(coordinate);
+          if (reading && !reading.final) {
+            setCloudSyncStatus(coordinate, { state: "uploading" });
+            await reading.settled;
+            if (reading.error) throw new Error(reading.error);
+          }
+          // The chunks are sent as they are stored here (already encrypted); only the ones a server hasn't had yet.
+          await bigWorkSettled(coordinate);
+          const state = await loadBigLocal(coordinate);
+          if (!state) throw new Error("This file's working copy is gone. Open the file again.");
+          const holds = await localHolds(state.root);
+          const sentKey = `${coordinate}#cloud-sent`;
+          const sent = (await readDocCopy<{ holds: string[]; servers: string[]; tried?: string[] }>(sentKey)) ?? { holds: [], servers: [] };
+          const already = new Set(sent.holds);
+          // A server added since the last upload has none of the earlier chunks: everything goes to it again. (One
+          // that was tried then and refused stays out of the sheet's list, and doesn't make every save re-send all.)
+          const fresh = targets.some((url) => !(sent.tried ?? sent.servers).includes(url));
+          const todo = fresh ? holds : holds.filter((x) => !already.has(x));
+          const holders = new Set<string>(targets);
+          for (let from = 0; from < todo.length; from += MOVE_BATCH) {
+            const batch: StagedBlob[] = await Promise.all(
+              todo.slice(from, from + MOVE_BATCH).map(async (x) => {
+                // Edits stored meanwhile can remove a chunk this version used: then upload the newer version instead.
+                const bytes = await readLocalBlob(current.id, x).catch(async (error) => {
+                  const latest = await loadBigLocal(coordinate).catch(() => null);
+                  if (latest && latest.gen !== state.gen) throw new UploadOutdated();
+                  throw error;
+                });
+                const ref: BlobRef = { x, n: bytes.byteLength, k: "", p: 0, c: 0, h: "" };
+                return { ref, blob: new Blob([bytes]) };
+              }),
+            );
+            setCloudSyncStatus(coordinate, { state: "uploading", done: from, total: todo.length });
+            uploadProgress.report({
+              phase: "uploading",
+              message: `Uploading ${fileName} to your servers…`,
+              tabs: [],
+              bytesDone: 0,
+              bytesTotal: 0,
+              blobsDone: from,
+              blobsTotal: todo.length,
+              servers: targets,
+            });
+            const uploaded = await uploadStaged(batch, {
+              servers: targets,
+              replicas: targets.length,
+              signer: editKeySigner(current.editKey),
+              fallbackSigner: signer,
+            });
+            for (const server of targets) if (!uploaded.every((blob) => blob.servers.includes(server))) holders.delete(server);
+          }
+          // Only servers that hold every chunk the sheet uses are listed in it (earlier uploads count too).
+          if (!fresh) for (const server of [...holders]) if (!sent.servers.includes(server)) holders.delete(server);
+          if (holders.size === 0) throw new Error("No storage server took every part of the file.");
+          const latest = await loadBigLocal(coordinate).catch(() => null);
+          if (latest && latest.gen !== state.gen) throw new UploadOutdated();
+          await publishBigRoot(stillWanted(), { ...state.root, servers: [...holders] });
+          await writeDocCopyNow(sentKey, { holds, servers: [...holders], tried: targets });
+          // Chunks of the previous upload that this version no longer uses come off the servers (not for a sheet
+          // shared with others: a collaborator's device may still be reading the version they belong to).
+          const now = new Set(holds);
+          const replaced = sent.holds.filter((x) => !now.has(x)).map((x) => ({ x, servers: sent.servers }));
+          const shared = current.sharedWith.length > 0 || current.collab?.mode === "link";
+          if (replaced.length > 0 && !shared) {
+            void deleteBlobs(replaced, { signer: editKeySigner(current.editKey) }).catch(() => {});
+          }
+        } else {
+          const local = await loadDocCache(current);
+          if (!local) throw new Error("This file's copy on this device is gone. Open the file again.");
+          const writer = isCollab(current) ? await writerFor(current, signer) : null;
+          let before = holdsOfMemory(reuseFor(coordinate));
+          if (before.length === 0) before = await publishedHolds(current);
+          const createdAt = Math.max(Math.floor(Date.now() / 1000), Math.floor((current.lastEventAt ?? 0) / 1000) + 1);
+          const document = { ...local.doc, title: current.title };
+          const event = await buildEvent(coordinate, {
+            sheetId: current.id,
+            document,
+            viewKey: current.viewKey,
+            editKey: current.editKey ?? (writer?.secret as string),
+            createdAt,
+            ...(writer ? { collab: { keys: sheetKeysOf(current), epoch: current.collab?.epoch ?? 1, secret: writer.secret, attestation: writer.attestation } } : {}),
+          });
+          stillWanted();
+          const result = await publishEvent(event, relays);
+          if ((await confirmStored(event, result.relays)) === "missing") throw new Error(NOT_STORED_MESSAGE);
+          void cleanUpAfterSave(current, before, document.sheets.map((sheet) => sheet.id)).catch(() => {});
+          replaceEntries(
+            entriesRef.current.map((item) =>
+              item.coordinate === coordinate ? { ...item, lastEventAt: event.created_at * 1000, lastEventId: event.id } : item,
+            ),
+          );
+        }
+        // Listed on the relays (as its cloud sheet), so it opens on the user's other devices: the first time, after
+        // a listing that didn't reach a relay, and when its name changed (Save as).
+        const listed = entriesRef.current.find((item) => item.coordinate === coordinate);
+        if (listed && cloudListedAs(coordinate) !== listed.title) {
+          await persistEntry(listed)
+            .then(() => setCloudListedAs(coordinate, listed.title))
+            .catch(() => {});
+        }
+        setCloudUploadOwed(coordinate, false);
+        setCloudSyncStatus(coordinate, { state: "uploaded", at: Date.now() });
+        if (current.file.big) {
+          uploadProgress.report({ phase: "done", message: `${fileName} is on your servers too.`, tabs: [], bytesDone: 0, bytesTotal: 0, blobsDone: 0, blobsTotal: 0, servers: targets });
+        }
+      } catch (error) {
+        if (error instanceof UploadOutdated) return "again";
+        if (error instanceof UploadDropped) {
+          setCloudSyncStatus(coordinate, undefined);
+          return "done";
+        }
+        setCloudSyncStatus(coordinate, { state: "failed", error: error instanceof Error ? error.message : String(error) });
+        if (current.file.big) {
+          uploadProgress.report({
+            phase: "error",
+            message: `${fileName} wasn't uploaded. The file on this computer is saved.`,
+            error: error instanceof Error ? error.message : String(error),
+            tabs: [],
+            bytesDone: 0,
+            bytesTotal: 0,
+            blobsDone: 0,
+            blobsTotal: 0,
+            servers: [],
+          });
+        }
+      }
+      return "done";
+    },
+    [buildEvent, cleanUpAfterSave, fetchServers, persistEntry, publishBigRoot, publishedHolds, relays, replaceEntries, reuseFor, signer],
+  );
+
+  /** One upload per sheet at a time; asked again while one runs, another follows it (with the newest state). */
+  const cloudRunsRef = useRef(new Map<string, { again: boolean; done: Promise<void> }>());
+  const syncFileToCloud = useCallback(
+    (entry: LibraryEntry): Promise<void> => {
+      const running = cloudRunsRef.current.get(entry.coordinate);
+      if (running) {
+        running.again = true;
+        return running.done;
+      }
+      const run = { again: false, done: Promise.resolve() };
+      run.done = (async () => {
+        // A version outdated by edits stored while it uploaded is followed by the newer one (a few times at most).
+        let outdated = 0;
+        do {
+          run.again = false;
+          if ((await syncOnce(entry.coordinate)) === "again" && ++outdated <= 5) run.again = true;
+        } while (run.again);
+      })().finally(() => cloudRunsRef.current.delete(entry.coordinate));
+      cloudRunsRef.current.set(entry.coordinate, run);
+      return run.done;
+    },
+    [syncOnce],
+  );
+  syncFileToCloudRef.current = syncFileToCloud;
+
+  /** Desktop: starts or stops keeping a file on the user's storage servers too. Starting uploads it now. */
+  const setFileCloud = useCallback(
+    (entry: LibraryEntry, on: boolean): LibraryEntry => {
+      const current = entriesRef.current.find((item) => item.coordinate === entry.coordinate) ?? entry;
+      if (!current.file) return current;
+      const updated: LibraryEntry = { ...current, file: { ...current.file, cloud: on || undefined } };
+      replaceEntries(entriesRef.current.map((item) => (item.coordinate === updated.coordinate ? updated : item)));
+      if (on) {
+        void syncFileToCloud(updated);
+      } else {
+        // The copy already on the servers stays (deleting the sheet removes it); it just stops following the file.
+        setCloudUploadOwed(updated.coordinate, false);
+        setCloudSyncStatus(updated.coordinate, undefined);
+      }
+      return updated;
+    },
+    [replaceEntries, syncFileToCloud],
   );
 
   const updateTitle = useCallback(
@@ -1386,9 +2141,41 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     async (entry: LibraryEntry) => {
       // Never saved: nothing exists outside this device.
       if (entry.draft) {
+        // A file on this computer only leaves the list: the file itself stays where it is. It leaves the list first,
+        // so an upload of it still running sees that and publishes nothing more.
+        if (entry.file) replaceEntries(entriesRef.current.filter((item) => item.coordinate !== entry.coordinate));
         removeDocCache(entry);
-        replaceEntries(entriesRef.current.filter((item) => item.coordinate !== entry.coordinate));
-        return;
+        if (entry.file?.big) {
+          // Still being read: stop reading (its clean-up drops what it stored) before the rest goes.
+          const reading = openingFile(entry.coordinate);
+          if (reading) {
+            reading.controller.abort();
+            await reading.settled;
+            setOpeningFile(entry.coordinate, null);
+          }
+          await bigWorkSettled(entry.coordinate);
+          removeBigLocal(entry.coordinate);
+          void dropLocalBlobs(entry.id).catch(() => {});
+        }
+        // A file uploaded to the user's servers at some point (even if uploading was switched off since): its copy
+        // there goes too, below, with every version uploaded (the file itself stays).
+        const uploaded = !!entry.file && !!entry.lastEventId;
+        if (entry.file) {
+
+          const sentKey = `${entry.coordinate}#cloud-sent`;
+          const sent = await readDocCopy<{ holds: string[]; servers: string[] }>(sentKey).catch(() => null);
+          if (uploaded && entry.editKey && sent && sent.holds.length > 0) {
+            void deleteBlobs(sent.holds.map((x) => ({ x, servers: sent.servers })), { signer: editKeySigner(entry.editKey) }).catch(() => {});
+          }
+          setCloudUploadOwed(entry.coordinate, false);
+          setCloudSyncStatus(entry.coordinate, undefined);
+          setCloudListedAs(entry.coordinate, null);
+          removeDocCopy(sentKey);
+        }
+        if (!uploaded) {
+          replaceEntries(entriesRef.current.filter((item) => item.coordinate !== entry.coordinate));
+          return;
+        }
       }
       if (entry.role === "owner" && entry.editKey) {
         const files = await storedFilesOf(entry);
@@ -1411,6 +2198,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         savePendingDeletes(entry.coordinate, []);
         reuseRef.current.delete(entry.coordinate);
       }
+      void removeFolderCopy(entry.coordinate).catch(() => {});
       removeDocCache(entry);
       const next = entriesRef.current.filter((item) => item.coordinate !== entry.coordinate);
       replaceEntries(next);
@@ -1850,6 +2638,16 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       parseShareLink,
       addLinkEntry,
       loadDocument,
+      loadCachedDocument,
+      openLocalFile,
+      saveLocalFile,
+      moveFileToCloud,
+      syncFileToCloud,
+      setFileCloud,
+      noteLocalFile,
+      storeBigFile,
+      bigFileState,
+      moveBigFileToCloud,
       fetchRemoteDocument,
       saveDocument,
       updateTitle,
@@ -1885,6 +2683,16 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       parseShareLink,
       addLinkEntry,
       loadDocument,
+      loadCachedDocument,
+      openLocalFile,
+      saveLocalFile,
+      moveFileToCloud,
+      syncFileToCloud,
+      setFileCloud,
+      noteLocalFile,
+      storeBigFile,
+      bigFileState,
+      moveBigFileToCloud,
       fetchRemoteDocument,
       saveDocument,
       updateTitle,

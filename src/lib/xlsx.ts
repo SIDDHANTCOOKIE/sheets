@@ -283,6 +283,11 @@ function applyCellToWorksheet(sheet: ExcelJS.Worksheet, cell: Cell, row: number,
 }
 
 export async function exportSpreadsheet(document: WorkbookDocument): Promise<void> {
+  await downloadBlob(`${fileSafeName(document.title)}.xlsx`, await xlsxBlob(document));
+}
+
+/** The workbook as an .xlsx file (values, formulas, column widths, row heights, merges and dropdowns). */
+export async function xlsxBlob(document: WorkbookDocument): Promise<Blob> {
   const ExcelJS = await loadExcelJS();
   const workbook = new ExcelJS.Workbook();
   workbook.creator = "Formstr Sheets";
@@ -343,20 +348,26 @@ export async function exportSpreadsheet(document: WorkbookDocument): Promise<voi
   }
 
   const buffer = await workbook.xlsx.writeBuffer();
-  const blob = new Blob([buffer], {
+  return new Blob([buffer], {
     type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
   });
-  await downloadBlob(`${fileSafeName(document.title)}.xlsx`, blob);
 }
 
 export function exportActiveSheetCsv(document: WorkbookDocument, sheetId?: string): Promise<void> {
+  const result = csvBlob(document, sheetId);
+  if (!result) return Promise.resolve();
+  return downloadBlob(`${fileSafeName(document.title)}-${fileSafeName(result.sheetName)}.csv`, result.blob);
+}
+
+/** One worksheet (the active one unless `sheetId` is given) as a CSV file; null for an empty workbook. */
+export function csvBlob(document: WorkbookDocument, sheetId?: string): { blob: Blob; sheetName: string } | null {
   const sheets = workbookToFortuneSheets(document);
   const targetId = sheetId ?? document.activeSheetId;
   const sheet =
     sheets.find((item) => item.id === targetId) ??
     sheets.find((item) => item.status === 1) ??
     sheets[0];
-  if (!sheet) return Promise.resolve();
+  if (!sheet) return null;
   const celldata = sheet.celldata ?? [];
   let maxRow = 0;
   let maxCol = 0;
@@ -386,8 +397,7 @@ export function exportActiveSheetCsv(document: WorkbookDocument, sheetId?: strin
         .join(","),
     )
     .join("\n");
-  const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
-  return downloadBlob(`${fileSafeName(document.title)}-${fileSafeName(sheet.name)}.csv`, blob);
+  return { blob: new Blob([csv], { type: "text/csv;charset=utf-8" }), sheetName: sheet.name };
 }
 
 /** A browser download on the web; the share sheet in the native app (see platform.ts). */

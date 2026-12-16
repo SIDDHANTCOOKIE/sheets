@@ -112,7 +112,8 @@ export interface BigTab {
 }
 
 export class BigSheetStore {
-  readonly root: SheetRootV2;
+  /** The root this store was opened from (replaced only by `grow` at the end of an import). */
+  root: SheetRootV2;
   tabs: BigTab[] = [];
   /** The root's tab entries as edited here (names, colours, order); they replace the root's on save. */
   private tabRoots: RootTab[] = [];
@@ -342,6 +343,61 @@ export class BigSheetStore {
       });
     }
     this.janitor.seed(this.blobHolds());
+  }
+
+  /**
+   * A file still being read (streamImport's onPartial): takes a newer partial root, and at the end (`final`) the real
+   * one, which this store then works on. Tabs keep their places (new ones come after); chunks that changed are read
+   * again; the rest stay as loaded. Only for a store nothing was edited in: the sheet is read-only meanwhile.
+   */
+  async grow(next: SheetRootV2, final = false): Promise<void> {
+    if (this.hasChanges) throw new Error("This sheet was edited while its file was still being read.");
+    for (let index = 0; index < next.tabs.length; index++) {
+      const entry = next.tabs[index];
+      let tab = this.tabs[index];
+      // Chunks that did not change keep their entry objects: a download in flight for them still lands.
+      const chunks = ((await resolveChunks(entry, next.servers, this.fetchBody)) ?? []).map((chunk, k) =>
+        tab?.chunks[k]?.ref.x === chunk.ref.x ? tab.chunks[k] : { ...chunk },
+      );
+      if (!tab) {
+        tab = { name: entry.name, chunks: [], indexed: false, rows: 0, cols: 26, colIds: [], layout: {} };
+        this.tabs.push(tab);
+        this.tabRoots.push({ ...entry });
+      }
+      const headChanged = chunks.length > 0 && tab.chunks[0]?.ref.x !== chunks[0].ref.x;
+      for (let k = 0; k < Math.max(chunks.length, tab.chunks.length); k++) {
+        if (tab.chunks[k]?.ref.x === chunks[k]?.ref.x) continue;
+        const key = this.key(index, k);
+        this.cache.delete(key);
+        this.loading.delete(key);
+        this.bodyEpoch.delete(key);
+      }
+      tab.chunks = chunks;
+      tab.name = entry.name;
+      tab.indexed = !!entry.chunks && !Array.isArray(entry.chunks);
+      this.tabRoots[index] = { ...entry };
+      const last = chunks[chunks.length - 1];
+      tab.rows = Math.max(tab.rows, last ? last.rowStart + last.rowCount : 0);
+      if (entry.cols && entry.cols.length > tab.cols) {
+        tab.cols = entry.cols.length;
+        tab.colIds = padCols(entry.cols, tab.cols);
+      }
+      if (headChanged) {
+        const head = await this.load(index, 0);
+        tab.layout = {};
+        tab.rows = Math.max(tab.rows, (head.rowCount as number | undefined) ?? 0, 100);
+        tab.cols = Math.max(tab.cols, (head.colCount as number | undefined) ?? 0, entry.cols?.length ?? 0);
+        tab.colIds = padCols(entry.cols, tab.cols);
+        for (const key of LAYOUT_KEYS) if (head[key] !== undefined) (tab.layout as Record<string, unknown>)[key] = head[key];
+      }
+    }
+    if (final) {
+      this.root = next;
+      this.byId = next.refs === "id";
+      for (const server of next.servers) if (!this.servers.includes(server)) this.servers.push(server);
+      this.janitor.seed(this.blobHolds());
+    }
+    this.emit();
   }
 
   // --- old files on the servers ----------------------------------------------------------------
