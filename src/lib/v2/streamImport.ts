@@ -258,6 +258,11 @@ export async function importXlsxToBlossom(file: Blob | ByteSource, options: Stre
     let summary: ImportSummary;
     try {
       summary = await handle.promise;
+    } catch (error) {
+      // Cancelled or failed: chunks still being stored land before this rejects, so the caller's clean-up
+      // (which deletes what this import stored) can't run ahead of a chunk and leave it behind on disk.
+      await Promise.allSettled([...chunkWork]);
+      throw error;
     } finally {
       options.signal?.removeEventListener("abort", abort);
       finished = true;

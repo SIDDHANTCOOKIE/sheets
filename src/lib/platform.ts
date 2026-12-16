@@ -12,7 +12,7 @@ import { invokeNative, isDesktopApp, listenNative } from "./storage/desktop";
 import type { ByteSource } from "./xlsxStream/protocol";
 import { flushStorage } from "./storage/kv";
 import { flushDocs } from "./storage/docs";
-import { flushRelayStorage, RELAY_DESKTOP_DEBOUNCE_MS } from "./storage/relayStorage";
+import { flushRelayStorage } from "./storage/relayStorage";
 
 export { isDesktopApp };
 
@@ -324,6 +324,11 @@ function openOutside(url: string): void {
   void invokeNative("open_external", { url }).catch((error) => console.error("Could not open link", error));
 }
 
+/** Closing the window waits at most this long for open sheets to store their edits... */
+const CLOSE_HANDLERS_MS = 30_000;
+/** ...and then this long for everything to reach the disk. */
+const CLOSE_FLUSH_MS = 5_000;
+
 /** Work that must finish before the desktop window closes (edits held in memory, stored on disk). */
 const closeHandlers = new Set<() => Promise<unknown>>();
 
@@ -337,10 +342,15 @@ async function initDesktopApp(navigate: (path: string) => void): Promise<void> {
   // Whatever is still only in memory is written before the window closes.
   const { getCurrentWindow } = await import("@tauri-apps/api/window");
   void getCurrentWindow().onCloseRequested(async () => {
-    await Promise.all([...closeHandlers].map((handler) => handler().catch(() => {})));
-    // The relay cache's last writes leave the worker after its short hold: wait for them to arrive.
-    await new Promise((resolve) => setTimeout(resolve, RELAY_DESKTOP_DEBOUNCE_MS + 100));
-    await Promise.all([flushStorage(), flushDocs(), flushRelayStorage()]).catch(() => {});
+    // Each step has a time limit: something stuck (a hung write) must never leave a window that won't close.
+    const step = (label: string, work: Promise<unknown>, ms: number) =>
+      Promise.race([
+        work.catch((error) => console.error(`Closing: ${label} failed`, error)),
+        new Promise((resolve) => setTimeout(resolve, ms)).then(() => console.error(`Closing: ${label} took over ${ms} ms; closing anyway`)),
+      ]);
+    await step("storing open sheets", Promise.allSettled([...closeHandlers].map((handler) => handler())), CLOSE_HANDLERS_MS);
+    // The relay worker hands over what it is still holding back, then everything is written to disk.
+    await step("writing to disk", Promise.all([flushRelayStorage(), flushStorage(), flushDocs()]), CLOSE_FLUSH_MS);
   });
 
   // Links leave the app for the browser (a sheet's own link stays here).

@@ -25,7 +25,7 @@ import {
 import { NoStorageServerError, type SheetRootV2 } from "../lib/v2/root";
 import { deleteBlobs, editKeySigner } from "../lib/v2/blossom";
 import { LOCAL_ENV } from "../lib/storage/localBlobs";
-import { trackBigWork, type BigLocalState, type OpeningFile } from "../lib/storage/bigLocal";
+import { trackBigWork, type OpeningFile } from "../lib/storage/bigLocal";
 import { beforeAppClose, openFileWriter, type FileStat } from "../lib/platform";
 import { uploadProgress } from "../lib/v2/progress";
 import type { LibraryEntry } from "../lib/types";
@@ -1293,17 +1293,19 @@ export function BigSheetView({
     [store, localFile, stillReading],
   );
   const genRef = useRef<number | null>(null);
-  const dialectRef = useRef<BigLocalState["csv"]>(undefined);
   useEffect(() => {
     if (!localFile) return;
     let gone = false;
     genRef.current = null;
-    void localState.then((state) => {
-      if (gone || !state) return;
-      genRef.current = state.gen;
-      dialectRef.current = state.csv;
-      setFileDirty(state.fileDirty);
-    });
+    localState.then(
+      (state) => {
+        if (gone || !state) return;
+        genRef.current = state.gen;
+        setFileDirty(state.fileDirty);
+      },
+      // Storing and writing wait for this state and report the failure themselves (nothing is written without it).
+      (error) => console.error("This file's state on this computer couldn't be read.", error),
+    );
     return () => {
       gone = true;
     };
@@ -1363,10 +1365,10 @@ export function BigSheetView({
     };
   }, [localFile, store]);
 
-  const writeFile = useCallback(
+  /** The write running now, if any (see writeFile). */
+  const writing = useRef<{ path: string; format: "xlsx" | "csv"; result: Promise<FileStat> } | null>(null);
+  const writeOnce = useCallback(
     async (path: string, format: "xlsx" | "csv"): Promise<FileStat> => {
-      if (!readyRef.current) throw new Error("The file hasn't finished opening. Nothing was written.");
-      if (pausedRef.current) throw new Error("The file is busy. Try again in a moment.");
       const name = path.split(/[\\/]/).pop() ?? path;
       const report = (phase: "uploading" | "done" | "error", message: string, done = 0, total = 0, error?: string) =>
         uploadProgress.report({ phase, message, error, tabs: [], bytesDone: done, bytesTotal: total, blobsDone: 0, blobsTotal: 0, servers: [], local: { file: name, action: "saving" } });
@@ -1381,7 +1383,13 @@ export function BigSheetView({
           const sink = (data: Uint8Array) => writer.write(data);
           const onProgress = (done: number, total: number) => report("uploading", `Writing part ${done} of ${total}…`, done, total);
           // A .csv is written the way it was read (encoding, byte-order mark, separator); a new one as UTF-8 with commas.
-          const dialect = entry.file?.format === "csv" ? dialectRef.current : undefined;
+          // The dialect comes from the stored state, waited for here: written before it is known, a semicolon or
+          // Windows-1252 file would come out as UTF-8 with commas.
+          const state = await localState;
+          const dialect = entry.file?.format === "csv" ? state?.csv : undefined;
+          if (format === "csv" && entry.file?.format === "csv" && !dialect) {
+            throw new Error("How this CSV file is written (its encoding and separator) isn't known, so it wasn't saved over. Use Save as.");
+          }
           if (format === "csv") await writeBigCsv(store, tab, sink, { onProgress, display: csvText, dialect });
           else await writeBigSheet(store, sink, { title: entry.title, onProgress });
         } catch (error) {
@@ -1409,6 +1417,27 @@ export function BigSheetView({
       }
     },
     [entry, library, store, storeEdits, tab],
+  );
+  const writeFile = useCallback(
+    async (path: string, format: "xlsx" | "csv"): Promise<FileStat> => {
+      if (!readyRef.current) throw new Error("The file hasn't finished opening. Nothing was written.");
+      if (pausedRef.current) throw new Error("The file is busy. Try again in a moment.");
+      // One write at a time: Ctrl+S pressed again (or held) while a big file is being written joins that write
+      // instead of starting a second one over it.
+      const running = writing.current;
+      if (running) {
+        if (running.path === path && running.format === format) return running.result;
+        throw new Error("The file is still being saved. Try again once it has finished.");
+      }
+      const result = writeOnce(path, format);
+      writing.current = { path, format, result };
+      try {
+        return await result;
+      } finally {
+        if (writing.current?.result === result) writing.current = null;
+      }
+    },
+    [writeOnce],
   );
   if (fileHandle) {
     fileHandle.current = localFile

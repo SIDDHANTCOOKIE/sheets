@@ -37,6 +37,8 @@ import { useProfiles } from "../providers/ProfileProvider";
 import { useToast } from "../providers/ToastProvider";
 import { getTheme, setTheme } from "../lib/local";
 import { kvGet, kvSet } from "../lib/storage/kv";
+import { openUploadChoice } from "../lib/storage/cloudSync";
+import { CloudUploadToggle } from "./CloudUploadToggle";
 import { downloadText, formatBytes, formatRelativeTime, shortNpub } from "../lib/utils";
 import { sheetPath } from "../lib/routes";
 import type { LibraryEntry, SheetDocument } from "../lib/types";
@@ -126,7 +128,8 @@ export function Dashboard({ loginOpen = false }: { loginOpen?: boolean }) {
   /** Desktop: a spreadsheet on disk opens to be edited in place, like in Excel. */
   const openLocal = async (opened: OpenedFile) => {
     try {
-      const entry = await library.openLocalFile(opened);
+      // With "Also upload to my servers" on, the file is kept on the user's storage servers too (uploaded in the background).
+      const entry = await library.openLocalFile(opened, { cloud: openUploadChoice() });
       navigate(sheetPath(entry));
     } catch (err) {
       toast(err instanceof Error ? err.message : "Couldn't open that file.", "error");
@@ -216,12 +219,16 @@ export function Dashboard({ loginOpen = false }: { loginOpen?: boolean }) {
           navigate(sheetPath(entry));
           return;
         }
-        if (stat.size === file.size && stat.modified === file.modified) {
+        // (A CSV an earlier version opened as a small sheet goes through openLocalFile, which reads it again the
+        // careful way, keeping its encoding and separator, unless it holds edits not written yet.)
+        const legacyCsv = file.format === "csv" && !file.big;
+        if (stat.size === file.size && stat.modified === file.modified && !legacyCsv) {
           navigate(sheetPath(entry));
           return;
         }
+        // Reading a listed file again keeps its own choice about uploading (the switch is for files opened anew).
         const opened = await reopenFile(file.path);
-        if (opened) await openLocalRef.current(opened);
+        if (opened) navigate(sheetPath(await library.openLocalFile(opened)));
       })
       .catch((err) => toast(err instanceof Error ? err.message : "Couldn't open that file.", "error"));
   };
@@ -293,6 +300,14 @@ export function Dashboard({ loginOpen = false }: { loginOpen?: boolean }) {
             >
               <FolderOpen size={17} /> Open file
             </button>
+          )}
+          {desktop && (
+            <CloudUploadToggle
+              onChange={(on) => {
+                // Uploading needs a storage server: offer to add one right away.
+                if (on && library.blossomServers.length === 0) setStorageOpen(true);
+              }}
+            />
           )}
           <nav className="sidebar-nav">
             <button

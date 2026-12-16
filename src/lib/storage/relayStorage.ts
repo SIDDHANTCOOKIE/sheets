@@ -108,9 +108,46 @@ export const nativeRelayBackend: RelayBackend = {
 /** Page side: the requests still being written, so closing the window can wait for them. */
 let serving: Promise<void> = Promise.resolve();
 
-/** Resolves once every relay cache request received so far is on disk. */
-export function flushRelayStorage(): Promise<void> {
-  return serving;
+const FLUSH_CHANNEL = "formstr-sheets:relay-flush";
+
+/**
+ * Resolves once every relay cache write is on disk: first the worker is asked to send what it is still
+ * holding back (its writes wait a moment to be batched) and answers when the page has stored them, then the
+ * page's own queue is awaited. Gives up waiting for the worker after `timeoutMs` (a stuck worker must not keep
+ * the window open), and still waits for the page's queue.
+ */
+export async function flushRelayStorage(timeoutMs = 3000, port: PortLike = new BroadcastChannel(FLUSH_CHANNEL)): Promise<void> {
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(done, timeoutMs);
+    function done() {
+      clearTimeout(timer);
+      port.onmessage = null;
+      (port as Partial<BroadcastChannel>).close?.();
+      resolve();
+    }
+    port.onmessage = (event) => {
+      if ((event.data as { kind?: string })?.kind === "flushed") done();
+    };
+    try {
+      port.postMessage({ kind: "flush" });
+    } catch {
+      done();
+    }
+  });
+  await serving;
+}
+
+/**
+ * Worker side: on the page's request (the window is closing), runs `flush` (which stops the relay and writes
+ * everything it holds back) and answers once it has finished.
+ */
+export function answerRelayFlush(flush: () => Promise<void>, port: PortLike = new BroadcastChannel(FLUSH_CHANNEL)): void {
+  port.onmessage = (event) => {
+    if ((event.data as { kind?: string })?.kind !== "flush") return;
+    void flush()
+      .catch((error) => console.error("Relay cache: flush failed", error))
+      .finally(() => port.postMessage({ kind: "flushed" }));
+  };
 }
 
 /** Page side: answers BridgeStorage. Start it before the relay worker, so its first load is answered. */

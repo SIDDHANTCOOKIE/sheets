@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { useNavigate } from "react-router-dom";
-import { ArrowRight, FileSpreadsheet, Loader2, Upload } from "lucide-react";
+import { ArrowRight, FileSpreadsheet, FolderOpen, Loader2, Upload } from "lucide-react";
+import { CloudUploadToggle } from "./CloudUploadToggle";
+import { openUploadChoice } from "../lib/storage/cloudSync";
 import { Dialog } from "./Dialog";
 import { TEMPLATES } from "../lib/templates";
 import { useLibrary } from "../providers/LibraryProvider";
@@ -79,6 +81,20 @@ export function NewSheetDialog({
         else if (shouldStream(picked)) await importBig(picked.source);
         else await importFile(await wholeFile(picked));
       }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Couldn't open that file.");
+    }
+  };
+
+  /** Desktop: opens a file to edit in place (not imported), uploaded too when "Also upload to my servers" is on. */
+  const openInPlace = async () => {
+    setError("");
+    try {
+      const picked = await pickSpreadsheetFile();
+      if (!picked) return;
+      const entry = await library.openLocalFile(picked, { cloud: openUploadChoice() });
+      onClose();
+      navigate(sheetPath(entry));
     } catch (err) {
       setError(err instanceof Error ? err.message : "Couldn't open that file.");
     }
@@ -264,6 +280,19 @@ Try anyway?`,
             if (file) void importFile(file);
           }}
         />
+
+        {isDesktopApp() && (
+          <div className="new-sheet-local">
+            <div className="new-sheet-local-copy">
+              <strong>Edit a file on this computer</strong>
+              <small>Opens it in place, like in Excel: Ctrl+S saves to the file itself.</small>
+            </div>
+            <CloudUploadToggle compact />
+            <button type="button" className="btn btn-outline" disabled={!!busy} onClick={() => void openInPlace()}>
+              <FolderOpen size={15} /> Open file
+            </button>
+          </div>
+        )}
 
         {error && <div className="form-error">{error}</div>}
       </div>

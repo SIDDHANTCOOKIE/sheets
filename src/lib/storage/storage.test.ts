@@ -39,7 +39,7 @@ vi.mock("./desktop", () => ({
 
 const kv = await import("./kv");
 const docs = await import("./docs");
-const { BridgeStorage, serveRelayStorage } = await import("./relayStorage");
+const { answerRelayFlush, BridgeStorage, flushRelayStorage, serveRelayStorage } = await import("./relayStorage");
 
 function memoryStorage(): Storage {
   const map = new Map<string, string>();
@@ -258,5 +258,33 @@ describe("relay cache bridge", () => {
     await expect(bridge.loadAll()).resolves.toEqual([]);
     await expect(bridge.batchPut([{ id: "x" } as never])).resolves.toBeUndefined();
     errors.mockRestore();
+  });
+
+  it("closing waits for the worker's held-back writes to be stored", async () => {
+    const [workerPort, pagePort] = linkedPorts();
+    const [workerFlushPort, pageFlushPort] = linkedPorts();
+    const backing = new MemoryStorage();
+    serveRelayStorage(pagePort, {
+      loadAll: () => backing.loadAll(),
+      batchPut: (events: never) => new Promise<void>((resolve) => setTimeout(() => void backing.batchPut(events).then(resolve), 30)),
+      batchDelete: (ids: never) => backing.batchDelete(ids),
+      clear: () => backing.clear(),
+      loadOutbox: () => backing.loadOutbox(),
+      putOutbox: (records: never) => backing.putOutbox(records),
+      deleteOutbox: (ids: never) => backing.deleteOutbox(ids),
+    });
+    const bridge = new BridgeStorage(workerPort);
+    const event = { id: "late", pubkey: "p", created_at: 1, kind: 1, tags: [], content: "", sig: "s" };
+    // The worker's relay still holds this write back; it only goes when the relay is stopped.
+    answerRelayFlush(() => bridge.batchPut([event]), workerFlushPort);
+    await flushRelayStorage(3000, pageFlushPort);
+    expect(await backing.loadAll()).toEqual([event]);
+  });
+
+  it("closing stops waiting for a worker that never answers", async () => {
+    const [, pageFlushPort] = linkedPorts();
+    const started = Date.now();
+    await flushRelayStorage(50, pageFlushPort);
+    expect(Date.now() - started).toBeLessThan(1000);
   });
 });

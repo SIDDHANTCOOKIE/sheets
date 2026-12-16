@@ -103,6 +103,23 @@ export function removeDocCopy(coordinate: string): void {
   enqueue(coordinate, () => withRetry(coordinate, version, () => invokeNative("doc_remove", { coordinate })));
 }
 
+const READ_RETRY_DELAYS_MS = [200, 1000, 3000];
+
+async function readWithRetry(coordinate: string): Promise<string | null> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await invokeNative<string | null>("doc_read", { coordinate });
+    } catch (error) {
+      if (attempt >= READ_RETRY_DELAYS_MS.length) {
+        throw new Error(
+          `This sheet's copy on this device couldn't be read (${error instanceof Error ? error.message : String(error)}). Try again in a moment.`,
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, READ_RETRY_DELAYS_MS[attempt]));
+    }
+  }
+}
+
 export async function readDocCopy<T>(coordinate: string): Promise<T | null> {
   let json: string | null;
   if (!isDesktopApp()) {
@@ -111,8 +128,18 @@ export async function readDocCopy<T>(coordinate: string): Promise<T | null> {
     json = recent.get(coordinate) ?? null;
   } else {
     await chains.get(coordinate);
-    json = await invokeNative<string | null>("doc_read", { coordinate }).catch(() => null);
-    remember(coordinate, json);
+    // A copy that is missing comes back as null. A read that fails (the file briefly locked by an antivirus or
+    // indexer, say) is retried, then thrown: treated as "no copy", it would let unsaved edits be replaced.
+    // Only a successful read is remembered, and only if nothing newer was stored while it ran (a retry can
+    // take seconds): then the newer copy is the answer.
+    const before = versions.get(coordinate);
+    const read = await readWithRetry(coordinate);
+    if (versions.get(coordinate) !== before && recent.has(coordinate)) {
+      json = recent.get(coordinate) ?? null;
+    } else {
+      json = read;
+      remember(coordinate, json);
+    }
   }
   if (json == null) return null;
   try {

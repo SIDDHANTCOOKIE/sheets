@@ -73,6 +73,12 @@ export interface LocalFile {
    * the sheet scrolls, and Ctrl+S streams the file back out a part at a time.
    */
   big?: boolean;
+  /**
+   * Desktop: also kept on the user's storage servers. The file stays the one being edited; after it is opened and
+   * after every save, the same sheet is uploaded as a cloud sheet, so it is backed up and opens on other devices.
+   * See lib/storage/cloudSync.ts.
+   */
+  cloud?: boolean;
 }
 
 export interface CollabKeys {

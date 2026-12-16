@@ -45,6 +45,7 @@ import { exportActiveSheetCsv, exportSpreadsheet } from "../lib/xlsx";
 import { fileStat, isDesktopApp, pickSavePath, reopenFile, revealFile, wholeFile, type FileStat, type OpenedFile } from "../lib/platform";
 import { acceptFolderCopy, changedFolderCopy, folderCopyOf } from "../lib/storage/sheetsFolder";
 import { kvGet, kvSet } from "../lib/storage/kv";
+import { cloudSyncStatus, cloudUploadOwed, onCloudSyncStatus } from "../lib/storage/cloudSync";
 import { createWorkbookFromFortune } from "../lib/workbook";
 import { formatRelativeTime, shortNpub } from "../lib/utils";
 import type { LibraryEntry, LoadedDocument, SaveState, SheetDocument } from "../lib/types";
@@ -77,6 +78,61 @@ const FILE_RECOVERY_DELAY_MS = 3000;
 /** Do two documents hold the same sheets (ignoring when they were saved)? */
 function sameContent(a: SheetDocument, b: SheetDocument): boolean {
   return JSON.stringify(a.sheets) === JSON.stringify(b.sheets);
+}
+
+/** Status bar: the upload of a file that is also kept on the user's storage servers (lib/storage/cloudSync.ts). */
+function CloudSyncLabel({ coordinate, onRetry }: { coordinate: string; onRetry: () => void }) {
+  const [status, setStatus] = useState(() => cloudSyncStatus(coordinate));
+  useEffect(() => {
+    setStatus(cloudSyncStatus(coordinate));
+    return onCloudSyncStatus(() => setStatus(cloudSyncStatus(coordinate)));
+  }, [coordinate]);
+  // Re-render each minute so "uploaded 2 min ago" stays true.
+  const [, tick] = useState(0);
+  useEffect(() => {
+    const timer = window.setInterval(() => tick((n) => n + 1), 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
+  if (!status && cloudUploadOwed(coordinate)) {
+    return (
+      <span className="statusbar-cloud is-failed">
+        <CloudOff size={11} /> Not uploaded yet ·{" "}
+        <button type="button" onClick={onRetry}>
+          Upload now
+        </button>
+      </span>
+    );
+  }
+  if (!status) {
+    return (
+      <span className="statusbar-cloud">
+        <CloudUpload size={11} /> On your servers too
+      </span>
+    );
+  }
+  if (status.state === "uploading") {
+    return (
+      <span className="statusbar-cloud is-uploading">
+        <Loader2 size={11} className="spin" /> Uploading to your servers
+        {status.total ? ` (${Math.round(((status.done ?? 0) / status.total) * 100)}%)` : "…"}
+      </span>
+    );
+  }
+  if (status.state === "uploaded") {
+    return (
+      <span className="statusbar-cloud is-uploaded">
+        <CheckCircle2 size={11} /> Uploaded {formatRelativeTime(status.at).toLowerCase()}
+      </span>
+    );
+  }
+  return (
+    <span className="statusbar-cloud is-failed" title={status.error}>
+      <CloudOff size={11} /> Upload failed ·{" "}
+      <button type="button" onClick={onRetry}>
+        Try again
+      </button>
+    </span>
+  );
 }
 
 function roleRank(role: LibraryEntry["role"]): number {
@@ -138,6 +194,17 @@ export function Editor() {
   }, [existing, parsedLink]);
   const entryKey = entry ? `${entry.coordinate}|${entry.viewKey}|${entry.editKey ?? ""}|${entry.role}|${entry.collab?.linkWriteKey ?? ""}` : "";
   const entryRef = useRef<LibraryEntry | null>(entry);
+
+  // A file kept on the user's servers too whose last upload didn't finish (failed, or the app closed during it):
+  // tried again when the sheet opens, in the background.
+  const syncCoordinate = entry?.file?.cloud ? entry.coordinate : null;
+  useEffect(() => {
+    if (!syncCoordinate || !cloudUploadOwed(syncCoordinate) || cloudSyncStatus(syncCoordinate)?.state === "uploading") return;
+    const current = entryRef.current;
+    if (current?.coordinate === syncCoordinate) void library.syncFileToCloud(current);
+    // Once per sheet opened.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [syncCoordinate]);
 
   const [sheetDocument, setSheetDocument] = useState<SheetDocument | null>(null);
   const documentRef = useRef<SheetDocument | null>(null);
@@ -532,6 +599,21 @@ export function Editor() {
         toast("Loaded the file again.", "info");
       } catch (err) {
         handle?.resume();
+        toast(err instanceof Error ? err.message : "Couldn't read the file.", "error");
+      }
+      return;
+    }
+    if (currentEntry?.file?.format === "csv" && change.kind === "file") {
+      // A CSV an earlier version opened as a small sheet: read again the careful way (it becomes a big-file sheet,
+      // which keeps its encoding and separator), never with the small reader, which would rewrite it on save.
+      try {
+        const opened = await reopenFile(change.path);
+        if (!opened) throw new Error("The file isn't there any more.");
+        entryRef.current = await library.openLocalFile(opened, { reload: true });
+        setOutside(null);
+        setReopenCount((count) => count + 1);
+        toast("Loaded the file again.", "info");
+      } catch (err) {
         toast(err instanceof Error ? err.message : "Couldn't read the file.", "error");
       }
       return;
@@ -1253,13 +1335,35 @@ export function Editor() {
                       }}
                     />
                     <MenuItem
-                      icon={<CloudUpload size={15} />}
-                      label="Move to the cloud"
+                      icon={entry.file.cloud ? <CloudOff size={15} /> : <CloudUpload size={15} />}
+                      label={entry.file.cloud ? "Stop uploading to my servers" : "Also upload to my servers"}
                       onClick={() => {
                         close();
-                        void moveToCloud();
+                        const on = !entry.file?.cloud;
+                        if (on && library.blossomServers.length === 0) {
+                          toast("Add a storage server first (Storage servers, on the home screen).", "error");
+                          return;
+                        }
+                        const updated = library.setFileCloud(entry, on);
+                        entryRef.current = updated;
+                        toast(
+                          on
+                            ? "Uploading this file to your servers. It's uploaded again after every save."
+                            : "This file isn't uploaded any more. The copy already on your servers stays.",
+                          "info",
+                        );
                       }}
                     />
+                    {!entry.file.cloud && (
+                      <MenuItem
+                        icon={<CloudUpload size={15} />}
+                        label="Move to the cloud"
+                        onClick={() => {
+                          close();
+                          void moveToCloud();
+                        }}
+                      />
+                    )}
                   </>
                 )}
                 {isDesktopApp() && (entry.file || folderCopyOf(entry.coordinate)) && (
@@ -1458,6 +1562,12 @@ export function Editor() {
         <span>{auth.relays.length} relays</span>
         <span className="statusbar-dot" />
         <span>{dirty ? "Local changes pending" : "Up to date"}</span>
+        {entry.file?.cloud && (
+          <>
+            <span className="statusbar-dot" />
+            <CloudSyncLabel coordinate={entry.coordinate} onRetry={() => void library.syncFileToCloud(entry)} />
+          </>
+        )}
         <span className="statusbar-grow" />
         {entry.role === "owner" && <span>{entry.sharedWith.length} collaborator{entry.sharedWith.length === 1 ? "" : "s"}</span>}
         {entry.role !== "owner" && (

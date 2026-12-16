@@ -307,7 +307,23 @@ describe("big files edited in place", () => {
     const bomStore = new BigSheetStore(bom.root, [], LOCAL_ENV);
     await bomStore.open();
     expect([...(await collect((sink) => writeBigCsv(bomStore, 0, sink, { display: csvField, dialect: bom.summary.csv })))]).toEqual([...withBom]);
+
+    // A tiny file (every CSV opened in place takes this path, not just big ones): Windows-1252, semicolons.
+    const tiny = new Uint8Array([...`Nom;Prix\r\nCafé;1,50\r\n`].map((char) => char.charCodeAt(0)));
+    const small = await openLocal(diskFile(tiny, "tiny.csv"), "csv", "tiny");
+    expect(small.summary.csv).toEqual({ encoding: "windows-1252", bom: false, separator: ";", newline: "\r\n" });
+    const smallStore = new BigSheetStore(small.root, [], LOCAL_ENV);
+    await smallStore.open();
+    expect([...(await collect((sink) => writeBigCsv(smallStore, 0, sink, { display: csvField, dialect: small.summary.csv })))]).toEqual([...tiny]);
   }, 60_000);
+
+  it("opens and writes back an empty .csv", async () => {
+    const empty = await openLocal(diskFile(new Uint8Array(0), "empty.csv"), "csv", "empty");
+    const store = new BigSheetStore(empty.root, [], LOCAL_ENV);
+    await store.open();
+    const out = await collect((sink) => writeBigCsv(store, 0, sink, { display: csvField, dialect: empty.summary.csv }));
+    expect(out.length).toBe(0);
+  });
 
   it("never writes or sweeps for a sheet that hasn't opened", async () => {
     const bytes = new TextEncoder().encode("a,b\r\n1,2\r\n");
